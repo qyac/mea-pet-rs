@@ -1,0 +1,19 @@
+[package]
+name = "meapet-panel"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "MeaPet Tauri v2 interactive panel (Ink-Sakura Night UI, Chinese IME, local IPC dual-shell client)"
+
+[lib]
+name = "meapet_panel_lib"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+meapet-protocol = { path = "../../../crates/meapet-protocol" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tauri = { version = "2", features = [] }

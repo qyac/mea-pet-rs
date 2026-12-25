@@ -5,6 +5,7 @@ members = [
     "crates/meapet-live2d-sys",
     "crates/meapet-pet-window",
     "crates/meapet-protocol",
+    "apps/meapet-panel/src-tauri",
 ]
 
 [workspace.package]

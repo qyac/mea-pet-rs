@@ -1,0 +1,254 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>MeaPet · 墨樱夜交互面板</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <div class="panel-shell" id="panel-root">
+    <!-- Top Brand & IPC Connection Header -->
+    <header class="panel-header">
+      <div class="brand-group">
+        <div class="brand-mark" aria-hidden="true">M</div>
+        <div>
+          <p class="eyebrow">INK-SAKURA NIGHT · DUAL-SHELL IPC</p>
+          <h1 class="panel-title">MeaPet 交互面板</h1>
+        </div>
+      </div>
+
+      <div class="header-actions">
+        <span
+          id="ipc-status-badge"
+          class="status-pill status-pill--pending"
+          role="status"
+          aria-live="polite"
+        >
+          <span class="status-dot" aria-hidden="true"></span>
+          <span id="ipc-status-text">连接检测中…</span>
+        </span>
+        <button
+          id="btn-reconnect"
+          type="button"
+          class="btn-secondary btn-compact"
+          title="重新连接并刷新桌宠状态"
+        >
+          重连
+        </button>
+      </div>
+    </header>
+
+    <main class="panel-main">
+      <!-- Card 1: Pet Telemetry & Latency Card (Moonlight Seam + Sakura Rule) -->
+      <section class="surface-card" aria-labelledby="section-ipc-heading">
+        <div class="section-head">
+          <div>
+            <h2 id="section-ipc-heading" class="section-title">双进程 IPC 通道与桌宠状态</h2>
+            <p id="ipc-endpoint-label" class="helper-text mono">端点：--</p>
+          </div>
+          <div class="inline-actions">
+            <button id="btn-ping-once" type="button" class="btn-secondary btn-compact">
+              单次 Ping
+            </button>
+            <button id="btn-ping-bench" type="button" class="btn-secondary btn-compact">
+              压测 20×
+            </button>
+          </div>
+        </div>
+
+        <div class="status-grid">
+          <div class="status-card">
+            <span class="meta-label">渲染模式</span>
+            <strong id="pet-render-mode" class="metric-value">--</strong>
+            <span id="pet-geometry" class="meta-sub mono">位置 -- · 尺寸 --</span>
+          </div>
+
+          <div class="status-card">
+            <span class="meta-label">IPC 往返延迟</span>
+            <strong id="ipc-latency-main" class="metric-value metric-value--sakura">-- ms</strong>
+            <span id="ipc-latency-detail" class="meta-sub mono">目标 &lt; 10.0 ms</span>
+          </div>
+
+          <div class="status-card">
+            <span class="meta-label">待机点击穿透</span>
+            <strong id="pet-standby-text" class="metric-value">关闭</strong>
+            <button
+              id="btn-toggle-standby"
+              type="button"
+              class="btn-ghost-inline"
+              aria-pressed="false"
+            >
+              切换待机穿透
+            </button>
+          </div>
+        </div>
+
+        <div class="bench-bar-wrap" aria-label="延迟指标条">
+          <div class="bench-bar-track">
+            <div id="bench-bar-fill" class="bench-bar-fill" style="width: 0%;"></div>
+          </div>
+          <span id="bench-summary-text" class="helper-text mono">尚未执行延迟压测</span>
+        </div>
+
+        <div class="endpoint-row">
+          <label for="endpoint-input" class="field-label">自定义端点</label>
+          <input
+            id="endpoint-input"
+            type="text"
+            class="text-input text-input--compact mono"
+            placeholder="例如 meapet-12345"
+            autocomplete="off"
+          />
+          <button id="btn-connect-custom" type="button" class="btn-secondary btn-compact">
+            切换端点
+          </button>
+        </div>
+      </section>
+
+      <!-- Card 2: Quick Motion, Expression & Floating Bubble Preview -->
+      <section class="surface-card" aria-labelledby="section-control-heading">
+        <div class="section-head">
+          <div>
+            <h2 id="section-control-heading" class="section-title">桌宠动作、表情与浮窗气泡</h2>
+            <p id="pet-last-action" class="helper-text">最近动作：-- · 最近表情：--</p>
+          </div>
+          <button
+            id="btn-toggle-bubble"
+            type="button"
+            class="btn-secondary btn-compact"
+            aria-expanded="true"
+            aria-controls="bubble-preview-drawer"
+          >
+            气泡预览
+          </button>
+        </div>
+
+        <div class="quick-control-row" role="group" aria-label="快捷动作">
+          <button type="button" class="btn-secondary btn-compact" data-motion-group="Idle" data-motion-index="0">
+            待机 Idle:0
+          </button>
+          <button type="button" class="btn-secondary btn-compact" data-motion-group="Angry" data-motion-index="0">
+            生气 Angry:0
+          </button>
+          <div class="expr-group">
+            <label for="expr-input" class="sr-only">表情 ID</label>
+            <input
+              id="expr-input"
+              type="text"
+              class="text-input text-input--compact"
+              placeholder="表情名（如 happy）"
+              autocomplete="off"
+            />
+            <button id="btn-set-expr" type="button" class="btn-secondary btn-compact">
+              应用表情
+            </button>
+          </div>
+        </div>
+
+        <!-- Ink-Sakura Night Speech Bubble Preview (REDESIGN.md §3.1) -->
+        <div id="bubble-preview-drawer" class="bubble-preview-drawer">
+          <div class="bubble-toolbar">
+            <span class="meta-label">墨樱夜双环气泡预览（仅正文，无标题栏）</span>
+            <label for="bubble-mood-select" class="sr-only">气泡心情描边</label>
+            <select id="bubble-mood-select" class="select-input">
+              <option value="neutral">默认 · 樱粉 (#FF9DBE)</option>
+              <option value="happy">开心 · 杏橙 (#FFC48F)</option>
+              <option value="curious">好奇 · 紫藤 (#B7A6FF)</option>
+              <option value="surprised">惊讶 · 暖黄 (#FFD37A)</option>
+              <option value="annoyed">生气 · 绯红 (#FF8FA0)</option>
+              <option value="sad">低落 · 雾蓝 (#8FA8DE)</option>
+            </select>
+          </div>
+
+          <div class="bubble-stage">
+            <div id="speech-bubble-preview" class="speech-bubble" data-mood="neutral">
+              <p id="speech-bubble-text" class="speech-bubble-text">
+                你好呀！在下方用中文输入法跟我打声招呼吧，我会通过本地 IPC 立刻回应动作。
+              </p>
+            </div>
+          </div>
+
+          <p class="arch-note">
+            <strong>架构备忘：</strong>双进程分离（<code>meapet-pet-window</code> 原生渲染 +
+            <code>meapet-panel</code> WebView2/WebKitGTK 按需唤起）避免 Linux Wayland 下
+            <code>winit</code> 与 <code>WebKitGTK</code> 事件循环冲突；气泡在 Windows/X11 优先独立透明浮窗，
+            Wayland 定位受限时降级为 <code>meapet-layer-shell</code> 离屏光栅化叠加。
+          </p>
+        </div>
+      </section>
+
+      <!-- Card 3: Chinese UTF-8 Conversation Timeline -->
+      <section class="surface-card timeline-section" aria-labelledby="section-timeline-heading">
+        <div class="section-head">
+          <div>
+            <h2 id="section-timeline-heading" class="section-title">对话与事件时间线</h2>
+            <p id="chat-count-label" class="helper-text">累计回传 0 条 · 支持完整 UTF-8 中文</p>
+          </div>
+          <button id="btn-clear-log" type="button" class="btn-ghost btn-compact">
+            清空视图
+          </button>
+        </div>
+
+        <div id="timeline-list" class="timeline-list" role="log" aria-live="polite">
+          <article class="turn-card turn-card--system">
+            <div class="turn-meta">
+              <span>系统就绪</span>
+              <span class="mono">Phase 0 Gate 3</span>
+            </div>
+            <p class="turn-body">
+              等待连接 <code>meapet-pet-window</code> 本地 IPC 通道。双击桌宠本体可随时把本面板带到前台。
+            </p>
+          </article>
+        </div>
+      </section>
+    </main>
+
+    <!-- Bottom Chat Composer with Chinese IME Composition Protection -->
+    <footer class="composer-shell">
+      <form id="chat-form" class="composer-card" novalidate>
+        <div class="composer-top">
+          <label for="chat-input" class="composer-title">对 Mea 说点什么</label>
+          <div class="composer-meta">
+            <span id="ime-status-pill" class="ime-pill ime-pill--idle" aria-live="polite">
+              IME 就绪（Enter 发送 · 组词 Enter 仅上屏）
+            </span>
+          </div>
+        </div>
+
+        <div class="composer-controls">
+          <div class="composer-input-col">
+            <textarea
+              id="chat-input"
+              class="chat-textarea"
+              rows="2"
+              placeholder="试试微软拼音 / fcitx5 输入：你好，Mea！测试中文输入法…"
+              aria-describedby="composer-feedback"
+              lang="zh-CN"
+            ></textarea>
+          </div>
+
+          <div class="composer-side-col">
+            <label for="chat-motion-select" class="sr-only">附带动作</label>
+            <select id="chat-motion-select" class="select-input select-input--motion" title="发送时附带动作">
+              <option value="Idle:0">附带 Idle:0</option>
+              <option value="Angry:0">附带 Angry:0</option>
+              <option value="">不触发动作</option>
+            </select>
+            <button id="btn-send" type="submit" class="btn-primary">
+              发送
+            </button>
+          </div>
+        </div>
+
+        <div class="composer-footer">
+          <span id="composer-feedback" class="composer-feedback" role="alert"></span>
+          <span class="composer-hint">Shift+Enter 换行 · Esc 清空提示</span>
+        </div>
+      </form>
+    </footer>
+  </div>
+
+  <script type="module" src="app.js"></script>
+</body>
+</html>
