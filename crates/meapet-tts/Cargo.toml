@@ -1,0 +1,21 @@
+[package]
+name = "meapet-tts"
+description = "Headless TTS backends for MeaPet: sherpa-onnx C API dynamic loader and external persistent vits_infer.py --serve subprocess"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+meapet-audio = { path = "../meapet-audio" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_System_LibraryLoader",
+] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
