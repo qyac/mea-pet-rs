@@ -50,6 +50,7 @@ impl VitsSubprocessConfig {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum VitsStatus {
+    PathsChecked,
     Ready {
         python_exe: String,
         script_path: String,
@@ -155,6 +156,8 @@ impl Default for VitsSynthesisParams {
 pub struct VitsSynthResult {
     pub output_wav: PathBuf,
     pub wav_bytes: Vec<u8>,
+    pub sample_rate: u32,
+    pub num_samples: usize,
     pub duration_ms: u64,
     pub synthesis_ms: u64,
 }
@@ -247,10 +250,19 @@ impl VitsServeClient {
                 };
             }
         }
-        VitsStatus::Ready {
-            python_exe: config.python_exe.display().to_string(),
-            script_path: config.script_path.display().to_string(),
-            model_path: config.model_path.as_ref().map(|p| p.display().to_string()),
+        VitsStatus::PathsChecked
+    }
+
+    /// Wait for the worker's ready event. Does not request synthesis or play audio.
+    pub fn probe(config: VitsSubprocessConfig) -> VitsStatus {
+        let mut client = Self::new(config);
+        match client.ensure_started() {
+            Ok(_) => VitsStatus::Ready {
+                python_exe: client.config.python_exe.display().to_string(),
+                script_path: client.config.script_path.display().to_string(),
+                model_path: client.ready_model().map(str::to_owned),
+            },
+            Err(err) => err.to_status(),
         }
     }
 
@@ -275,6 +287,11 @@ impl VitsServeClient {
 
         let start = Instant::now();
         let mut cmd = Command::new(&self.config.python_exe);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        }
         cmd.arg(&self.config.script_path).arg("--serve");
         if let Some(ref model) = self.config.model_path {
             cmd.arg("--model").arg(model);
@@ -294,10 +311,11 @@ impl VitsServeClient {
             .stderr(Stdio::null());
 
         let mut child = cmd.spawn().map_err(|e| {
-            VitsError::MissingPython(format!(
-                "failed to spawn '{}': {e}",
-                self.config.python_exe.display()
-            ))
+            if e.kind() == std::io::ErrorKind::NotFound {
+                VitsError::MissingPython(self.config.python_exe.display().to_string())
+            } else {
+                VitsError::ProcessExitedEarly(format!("failed to spawn Python: {e}"))
+            }
         })?;
         let stdin = child
             .stdin
@@ -494,12 +512,8 @@ impl VitsServeClient {
             .and_then(Value::as_bool)
             .unwrap_or(false);
         if !ok {
-            let err = response_val
-                .get("error")
-                .and_then(Value::as_str)
-                .unwrap_or("unknown VITS synthesis error")
-                .to_string();
-            return Err(VitsError::RemoteError(err));
+            // The external engine may echo prompts and paths in its error text.
+            return Err(VitsError::RemoteError("worker rejected synthesis".into()));
         }
 
         let wav_bytes = std::fs::read(out_path).map_err(|e| {
@@ -508,13 +522,15 @@ impl VitsServeClient {
                 out_path.display()
             ))
         })?;
-        let duration_ms = meapet_audio::parse_wav_duration_ms(&wav_bytes)
+        let info = meapet_audio::parse_wav_info(&wav_bytes)
             .map_err(|e| VitsError::Io(format!("invalid WAV emitted by VITS: {e}")))?;
 
         Ok(VitsSynthResult {
             output_wav: out_path.to_path_buf(),
             wav_bytes,
-            duration_ms,
+            sample_rate: info.sample_rate,
+            num_samples: info.num_samples,
+            duration_ms: info.duration_ms,
             synthesis_ms,
         })
     }

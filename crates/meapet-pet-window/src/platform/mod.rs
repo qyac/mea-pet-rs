@@ -44,15 +44,9 @@ pub fn attach_backend(
     #[cfg(target_os = "linux")]
     {
         let _ = options.clip_visual_alpha;
-        if wayland::is_wayland_session() {
-            match wayland::WaylandLayerBackend::attach(initial_mask.clone(), options) {
-                Ok(backend) => return Ok(Box::new(backend)),
-                Err(err) => {
-                    eprintln!(
-                        "[pet-window] Wayland layer-shell unavailable ({err}); falling back to X11 XShape"
-                    );
-                }
-            }
+        use raw_window_handle::{HasDisplayHandle, RawDisplayHandle};
+        if matches!(window.display_handle().map(|h| h.as_raw()), Ok(RawDisplayHandle::Wayland(_))) {
+            return Ok(Box::new(wayland::WaylandLayerBackend::attach(initial_mask, options)?));
         }
         let backend = x11::X11ShapeBackend::attach(window, initial_mask, options)?;
         Ok(Box::new(backend))

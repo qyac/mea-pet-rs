@@ -13,6 +13,29 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use image::{Rgba, RgbaImage};
 use meapet_protocol::{IpcClient, PanelCommand, PetToPanel};
 
+/// Nearest-rank 0-based index for percentile `pct` (`1..=100`) over `len` sorted samples:
+/// `ceil(len * pct / 100) - 1`, clamped to `0..len`.
+fn nearest_rank_index(len: usize, pct: usize) -> usize {
+    debug_assert!(len > 0);
+    let p = pct.clamp(1, 100);
+    len.saturating_mul(p)
+        .div_ceil(100)
+        .saturating_sub(1)
+        .min(len - 1)
+}
+
+#[test]
+fn nearest_rank_percentile_indices_match_definition() {
+    assert_eq!(nearest_rank_index(1, 50), 0);
+    assert_eq!(nearest_rank_index(1, 95), 0);
+    assert_eq!(nearest_rank_index(10, 50), 4);
+    assert_eq!(nearest_rank_index(10, 95), 9);
+    assert_eq!(nearest_rank_index(25, 50), 12);
+    assert_eq!(nearest_rank_index(25, 95), 23);
+    assert_eq!(nearest_rank_index(100, 50), 49);
+    assert_eq!(nearest_rank_index(100, 95), 94);
+}
+
 #[test]
 fn live_pet_window_ipc_roundtrip_chinese_utf8_and_sub_10ms_latency() {
     let stamp = SystemTime::now()
@@ -63,9 +86,10 @@ fn live_pet_window_ipc_roundtrip_chinese_utf8_and_sub_10ms_latency() {
             rtts_ms.push(reply.rtt.as_secs_f64() * 1000.0);
         }
         rtts_ms.sort_by(|a, b| a.total_cmp(b));
-        let p50 = rtts_ms[rtts_ms.len() / 2];
-        let p95 = rtts_ms[((rtts_ms.len() as f64) * 0.95) as usize - 1];
-        let max = *rtts_ms.last().unwrap();
+        let n = rtts_ms.len();
+        let p50 = rtts_ms[nearest_rank_index(n, 50)];
+        let p95 = rtts_ms[nearest_rank_index(n, 95)];
+        let max = rtts_ms[n - 1];
         assert!(
             p95 < 10.0,
             "IPC p95 RTT exceeded 10 ms budget: p50={p50:.3}ms p95={p95:.3}ms max={max:.3}ms"

@@ -316,6 +316,7 @@ pub enum SherpaStatus {
     MissingLibrary {
         searched_paths: Vec<String>,
     },
+    LoadFailed { library_path: String, reason: String },
     MissingModel {
         path: String,
     },
@@ -334,6 +335,7 @@ pub enum SherpaStatus {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SherpaError {
     MissingLibrary { searched_paths: Vec<String> },
+    LoadFailed { library_path: String, reason: String },
     MissingModel { path: String },
     SymbolMismatch { library_path: String, missing_symbol: String },
     InvalidString(String),
@@ -344,6 +346,9 @@ pub enum SherpaError {
 impl SherpaError {
     pub fn to_status(&self) -> SherpaStatus {
         match self {
+            SherpaError::LoadFailed { library_path, reason } => SherpaStatus::LoadFailed {
+                library_path: library_path.clone(), reason: reason.clone(),
+            },
             SherpaError::MissingLibrary { searched_paths } => SherpaStatus::MissingLibrary {
                 searched_paths: searched_paths.clone(),
             },
@@ -370,6 +375,7 @@ impl SherpaError {
 impl fmt::Display for SherpaError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            SherpaError::LoadFailed { library_path, reason } => write!(f, "cannot load '{library_path}': {reason}"),
             SherpaError::MissingLibrary { searched_paths } => write!(
                 f,
                 "sherpa-onnx C API library not found (searched: {})",
@@ -698,7 +704,6 @@ struct SherpaApi {
 impl SherpaApi {
     fn load_from_candidates(candidates: &[PathBuf]) -> Result<Self, SherpaError> {
         let mut searched = Vec::new();
-        let mut last_open_err: Option<String> = None;
 
         for candidate in candidates {
             let display = candidate.display().to_string();
@@ -707,19 +712,19 @@ impl SherpaApi {
             if candidate.components().count() > 1 && !candidate.is_file() {
                 continue;
             }
-            match dynlib::NativeLibrary::open(candidate) {
+            // LoadLibraryExW needs a fully qualified native path when resolving sibling DLLs.
+            let path = candidate.canonicalize().unwrap_or_else(|_|candidate.clone());
+            match dynlib::NativeLibrary::open(&path) {
                 Ok(lib) => {
                     return Self::bind_symbols(lib, candidate.clone());
                 }
-                Err(err) => {
-                    last_open_err = Some(err);
+                Err(reason) if candidate.is_file() => {
+                    return Err(SherpaError::LoadFailed {library_path: display, reason});
                 }
+                Err(_) => continue,
             }
         }
 
-        if let Some(err) = last_open_err {
-            searched.push(format!("last_error={err}"));
-        }
         Err(SherpaError::MissingLibrary {
             searched_paths: searched,
         })
@@ -773,7 +778,7 @@ impl SherpaApi {
 pub fn default_library_candidates(explicit: Option<&Path>) -> Vec<PathBuf> {
     let mut out = Vec::new();
     if let Some(p) = explicit {
-        out.push(p.to_path_buf());
+        return vec![p.to_path_buf()];
     }
     if let Some(env_path) = std::env::var_os("SHERPA_ONNX_LIB").filter(|v| !v.is_empty()) {
         out.push(PathBuf::from(env_path));
@@ -807,6 +812,10 @@ impl SherpaTtsEngine {
     ) -> Result<Self, SherpaError> {
         model_cfg.validate_files()?;
         let api = SherpaApi::load_from_candidates(library_candidates)?;
+        // Do not hand a different generation of the C API our v2.0 layout.
+        if !api.version_string().is_some_and(|v| v.starts_with("2.0.")) {
+            return Err(SherpaError::InitFailed("expected sherpa-onnx C API 2.0.x".into()));
+        }
 
         let mut arena: Vec<CString> = Vec::new();
         fn push_cstr(arena: &mut Vec<CString>, s: &str) -> Result<*const c_char, SherpaError> {
@@ -988,6 +997,9 @@ impl SherpaTtsEngine {
             return Err(SherpaError::SynthesisFailed(
                 "input text must not be empty".to_string(),
             ));
+        }
+        if speaker_id < 0 || (self.num_speakers > 0 && speaker_id >= self.num_speakers) {
+            return Err(SherpaError::SynthesisFailed("speaker id out of range".into()));
         }
         let c_text = CString::new(text)
             .map_err(|_| SherpaError::InvalidString("input text contains NUL byte".to_string()))?;

@@ -186,6 +186,8 @@ enum RenderSource {
 }
 
 enum PetUserEvent {
+    #[cfg(target_os = "linux")]
+    LayerPointer(meapet_layer_shell::PointerEvent),
     IpcCommand {
         request: PanelToPet,
         reply_tx: mpsc::SyncSender<PetToPanel>,
@@ -299,7 +301,22 @@ pub fn run_pet_window(config: PetWindowConfig) -> Result<(), WindowError> {
 
     let hit_mask_rect_count = hit_mask.to_rects().len();
 
-    let event_loop = EventLoop::<PetUserEvent>::with_user_event()
+    let mut builder = EventLoop::<PetUserEvent>::with_user_event();
+    #[cfg(target_os = "linux")]
+    if platform::wayland::is_wayland_session() {
+        // winit's display type is fixed for the lifetime of the event loop.
+        // XShape cannot attach to an already-created Wayland window.
+        if let Err(err) = meapet_layer_shell::LayerShell::init() {
+            if !std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty()) {
+                return Err(WindowError::Platform(format!("{err}; no X11 DISPLAY for fallback")));
+            }
+            eprintln!("[pet-window] Wayland layer-shell unavailable ({err}); using X11 XShape");
+            winit::platform::x11::EventLoopBuilderExtX11::with_x11(&mut builder);
+        } else {
+            winit::platform::wayland::EventLoopBuilderExtWayland::with_wayland(&mut builder);
+        }
+    }
+    let event_loop = builder
         .build()
         .map_err(|e| WindowError::EventLoop(e.to_string()))?;
     event_loop.set_control_flow(ControlFlow::Wait);
@@ -356,6 +373,8 @@ pub fn run_pet_window(config: PetWindowConfig) -> Result<(), WindowError> {
     });
 
     let mut app = PetWindowApp {
+        #[cfg(target_os = "linux")]
+        proxy: event_loop.create_proxy(),
         config,
         source,
         window_size: initial_size,
@@ -392,6 +411,9 @@ pub fn run_pet_window(config: PetWindowConfig) -> Result<(), WindowError> {
     if let Some(server) = app.ipc_server.take() {
         server.shutdown();
     }
+    drop(app.backend.take());
+    #[cfg(target_os = "linux")]
+    meapet_layer_shell::LayerShell::cleanup();
 
     if let Some(err) = app.fatal_error {
         return Err(err);
@@ -467,6 +489,8 @@ fn alpha_stats_from_4bpp(pixels: &[u8], width: u32, height: u32, threshold: u8) 
 }
 
 struct PetWindowApp {
+    #[cfg(target_os = "linux")]
+    proxy: winit::event_loop::EventLoopProxy<PetUserEvent>,
     config: PetWindowConfig,
     source: RenderSource,
     window_size: (u32, u32),
@@ -707,7 +731,7 @@ impl PetWindowApp {
                 self.last_chat_text = Some(text.clone());
                 self.chat_count += 1;
                 eprintln!(
-                    "[pet-window] ipc_submit_chat id={id} count={} text={text:?}",
+                    "[pet-window] ipc_submit_chat id={id} count={}",
                     self.chat_count
                 );
                 let mut ok = true;
@@ -806,6 +830,75 @@ impl PetWindowApp {
                     state: self.build_snapshot(),
                 }
             }
+        }
+    }
+
+    fn handle_button(&mut self, ptr_button: PointerButton, state: ElementState, event_loop: &ActiveEventLoop) {
+                let screen = self.current_screen_cursor();
+                let client = self.resolve_button_client_cursor(screen);
+
+                match state {
+                    ElementState::Pressed => {
+                        let is_opaque = self.hit_mask.is_opaque(client.x, client.y);
+                        let zone = self.hit_mask.classify_zone(client.x, client.y);
+                        let events = self.interaction.on_button_down(
+                            ptr_button,
+                            client,
+                            screen,
+                            self.window_origin,
+                            is_opaque,
+                            zone,
+                        );
+                        if ptr_button == PointerButton::Left && is_opaque {
+                            if let Some(win) = self.window.as_ref() {
+                                set_pointer_capture(win, true);
+                            }
+                        }
+                        self.handle_pet_events(events, event_loop);
+                    }
+                    ElementState::Released => {
+                        if ptr_button == PointerButton::Left {
+                            if let Some(win) = self.window.as_ref() {
+                                set_pointer_capture(win, false);
+                            }
+                        }
+                        let events = self.interaction.on_button_up(
+                            ptr_button,
+                            client,
+                            screen,
+                            Instant::now(),
+                        );
+                        self.handle_pet_events(events, event_loop);
+                    }
+                }
+
+    }
+
+    #[cfg(target_os = "linux")]
+    fn layer_pointer(&mut self, event: meapet_layer_shell::PointerEvent, event_loop: &ActiveEventLoop) {
+        use meapet_layer_shell::PointerEvent;
+        match event {
+            PointerEvent::Motion {x,y} => {
+                self.last_client_cursor = ClientPoint{x,y};
+                self.has_cursor_moved = true;
+                let events = self.interaction.on_pointer_move(self.current_screen_cursor());
+                self.handle_pet_events(events, event_loop);
+            }
+            PointerEvent::Button{code,pressed} => {
+                let button = match code {
+                    0x110 => PointerButton::Left,
+                    0x111 => PointerButton::Right,
+                    0x112 => PointerButton::Middle,
+                    _ => return,
+                };
+                self.handle_button(button, if pressed {ElementState::Pressed} else {ElementState::Released}, event_loop);
+            }
+            PointerEvent::Leave => {
+                self.has_cursor_moved = false;
+                let events = self.interaction.on_capture_lost();
+                self.handle_pet_events(events, event_loop);
+            }
+            PointerEvent::Closed => event_loop.exit(),
         }
     }
 
@@ -929,7 +1022,9 @@ impl PetWindowApp {
 
         // Global cursor mouse-follow (works even when cursor is outside the pet window).
         let gaze_target = if !self.interaction.is_dragging() {
-            global_cursor_position().map(|cursor| {
+            global_cursor_position().or_else(|| self.has_cursor_moved.then_some(ScreenPoint{
+                x:self.window_origin.x+self.last_client_cursor.x, y:self.window_origin.y+self.last_client_cursor.y,
+            })).map(|cursor| {
                 let (w, h) = session.dimensions();
                 GazeTracker::normalize_screen_cursor(
                     cursor.x,
@@ -1106,6 +1201,8 @@ impl PetWindowApp {
 impl ApplicationHandler<PetUserEvent> for PetWindowApp {
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: PetUserEvent) {
         match event {
+            #[cfg(target_os = "linux")]
+            PetUserEvent::LayerPointer(event) => self.layer_pointer(event, event_loop),
             PetUserEvent::IpcCommand { request, reply_tx } => {
                 let reply = self.handle_ipc_command(request, event_loop);
                 let _ = reply_tx.send(reply);
@@ -1169,6 +1266,23 @@ impl ApplicationHandler<PetUserEvent> for PetWindowApp {
                 return;
             }
         };
+
+        #[cfg(target_os = "linux")]
+        if backend.backend_kind() == RenderBackendKind::LinuxWaylandLayer {
+            let (tx,rx) = mpsc::channel();
+            let proxy = self.proxy.clone();
+            if let Err(err) = backend.listen(tx).and_then(|_| {
+                std::thread::Builder::new().name("meapet-layer-input".into()).spawn(move || {
+                    for ev in rx {
+                        if proxy.send_event(PetUserEvent::LayerPointer(ev)).is_err() {break}
+                    }
+                }).map(|_|()).map_err(|e|WindowError::Platform(e.to_string()))
+            }) {
+                self.fatal_error = Some(err);
+                event_loop.exit();
+                return;
+            }
+        }
 
         let present_res = match &self.source {
             RenderSource::Static { frame, .. } => backend.present(frame, initial_pos),
@@ -1291,43 +1405,7 @@ impl ApplicationHandler<PetUserEvent> for PetWindowApp {
                         self.window_origin = origin;
                     }
                 }
-                let screen = self.current_screen_cursor();
-                let client = self.resolve_button_client_cursor(screen);
-
-                match state {
-                    ElementState::Pressed => {
-                        let is_opaque = self.hit_mask.is_opaque(client.x, client.y);
-                        let zone = self.hit_mask.classify_zone(client.x, client.y);
-                        let events = self.interaction.on_button_down(
-                            ptr_button,
-                            client,
-                            screen,
-                            self.window_origin,
-                            is_opaque,
-                            zone,
-                        );
-                        if ptr_button == PointerButton::Left && is_opaque {
-                            if let Some(win) = self.window.as_ref() {
-                                set_pointer_capture(win, true);
-                            }
-                        }
-                        self.handle_pet_events(events, event_loop);
-                    }
-                    ElementState::Released => {
-                        if ptr_button == PointerButton::Left {
-                            if let Some(win) = self.window.as_ref() {
-                                set_pointer_capture(win, false);
-                            }
-                        }
-                        let events = self.interaction.on_button_up(
-                            ptr_button,
-                            client,
-                            screen,
-                            Instant::now(),
-                        );
-                        self.handle_pet_events(events, event_loop);
-                    }
-                }
+                self.handle_button(ptr_button, state, event_loop);
             }
             WindowEvent::Focused(false) => {
                 if self.interaction.is_left_active() {

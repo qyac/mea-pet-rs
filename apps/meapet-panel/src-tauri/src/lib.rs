@@ -235,6 +235,17 @@ pub struct SmokeTestReport {
     pub chinese_text_preserved: bool,
 }
 
+/// Nearest-rank 0-based index for percentile `pct` (`1..=100`) over `len` sorted samples:
+/// `ceil(len * pct / 100) - 1`, clamped to `0..len`.
+pub fn nearest_rank_index(len: usize, pct: usize) -> usize {
+    debug_assert!(len > 0);
+    let p = pct.clamp(1, 100);
+    len.saturating_mul(p)
+        .div_ceil(100)
+        .saturating_sub(1)
+        .min(len - 1)
+}
+
 /// Computes `min / p50 / p95 / max / avg` from millisecond latency samples.
 pub fn compute_latency_stats(samples_ms: Vec<f64>) -> PingBenchmarkResult {
     if samples_ms.is_empty() {
@@ -256,10 +267,8 @@ pub fn compute_latency_stats(samples_ms: Vec<f64>) -> PingBenchmarkResult {
     let min_ms = sorted[0];
     let max_ms = sorted[n - 1];
     let avg_ms = sum / (n as f64);
-    let p50_idx = ((n - 1) as f64 * 0.50).round() as usize;
-    let p95_idx = ((n - 1) as f64 * 0.95).ceil() as usize;
-    let p50_ms = sorted[p50_idx.min(n - 1)];
-    let p95_ms = sorted[p95_idx.min(n - 1)];
+    let p50_ms = sorted[nearest_rank_index(n, 50)];
+    let p95_ms = sorted[nearest_rank_index(n, 95)];
 
     PingBenchmarkResult {
         count: n,
@@ -771,13 +780,37 @@ mod tests {
 
     #[test]
     fn latency_stats_computes_percentiles() {
+        // Verify nearest-rank indexing across edge and typical sample sizes.
+        assert_eq!(nearest_rank_index(1, 50), 0);
+        assert_eq!(nearest_rank_index(1, 95), 0);
+        assert_eq!(nearest_rank_index(2, 50), 0);
+        assert_eq!(nearest_rank_index(2, 95), 1);
+        assert_eq!(nearest_rank_index(10, 50), 4);
+        assert_eq!(nearest_rank_index(10, 95), 9);
+        assert_eq!(nearest_rank_index(20, 50), 9);
+        assert_eq!(nearest_rank_index(20, 95), 18);
+        assert_eq!(nearest_rank_index(25, 50), 12);
+        assert_eq!(nearest_rank_index(25, 95), 23);
+        assert_eq!(nearest_rank_index(100, 50), 49);
+        assert_eq!(nearest_rank_index(100, 95), 94);
+
         let stats = compute_latency_stats(vec![0.1, 0.5, 0.2, 0.9, 0.3, 0.4, 0.6, 0.7, 0.8, 1.0]);
         assert_eq!(stats.count, 10);
         assert!((stats.min_ms - 0.1).abs() < 1e-6);
         assert!((stats.max_ms - 1.0).abs() < 1e-6);
         assert!((stats.avg_ms - 0.55).abs() < 1e-3);
-        assert!(stats.p50_ms >= 0.5 && stats.p50_ms <= 0.6);
-        assert!(stats.p95_ms >= 0.9);
+        assert!((stats.p50_ms - 0.5).abs() < 1e-6);
+        assert!((stats.p95_ms - 1.0).abs() < 1e-6);
+
+        let single = compute_latency_stats(vec![0.42]);
+        assert_eq!(single.count, 1);
+        assert!((single.p50_ms - 0.42).abs() < 1e-6);
+        assert!((single.p95_ms - 0.42).abs() < 1e-6);
+
+        let twenty_five: Vec<f64> = (1..=25).map(|v| v as f64).collect();
+        let s25 = compute_latency_stats(twenty_five);
+        assert!((s25.p50_ms - 13.0).abs() < 1e-6);
+        assert!((s25.p95_ms - 24.0).abs() < 1e-6);
     }
 
     #[test]

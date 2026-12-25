@@ -716,7 +716,7 @@ impl Bridge {
     /// Refresh the clickable input region of a live context (called from
     /// the `configure` handler when the surface was clickable before the
     /// resize — §4.7-7).
-    fn refresh_input_region(&mut self, handle: u64) {
+    pub(crate) fn refresh_input_region(&mut self, handle: u64) {
         let flush_err = if let Some(Core::Live(live)) = &self.core {
             if let Some(e) = self.handles.get_mut(handle) {
                 e.ctx.apply_input_region(&live.compositor, &live.qh);

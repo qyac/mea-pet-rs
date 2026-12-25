@@ -18,7 +18,7 @@ use meapet_tts::sherpa::{
     default_library_candidates, probe_sherpa, SherpaModelConfig, SherpaStatus, SherpaTtsEngine,
 };
 use meapet_tts::vits_subprocess::{
-    VitsServeClient, VitsStatus, VitsSubprocessConfig, VitsSynthesisParams,
+    VitsServeClient, VitsStatus, VitsSubprocessConfig, VitsSynthesisParams, VitsSynthResult,
 };
 use meapet_tts::SynthesisMetrics;
 use serde::Serialize;
@@ -95,7 +95,8 @@ fn print_usage() {
         "gate4_tts_poc — Phase 0 Gate 4 sherpa-onnx + vits_infer.py --serve + rodio PoC\n\
          \n\
          OPTIONS:\n\
-           --doctor                 Print honest JSON diagnostics only (no synthesis/playback)\n\
+           --doctor                 Probe engines without synthesis or playback\n\
+           --doctor-format json     Print diagnostics as JSON (default)\n\
            --sherpa-lib <PATH>      Path to sherpa-onnx-c-api.dll / libsherpa-onnx-c-api.so\n\
            --sherpa-model <DIR>     Path to offline ONNX VITS model directory\n\
            --sherpa-text <TEXT>     Text to synthesize via sherpa-onnx\n\
@@ -136,6 +137,11 @@ fn parse_cli() -> Result<Option<Cli>, String> {
                 return Ok(None);
             }
             "--doctor" => cli.doctor_only = true,
+            "--doctor-format" => {
+                if args.next().as_deref() != Some("json") {
+                    return Err("--doctor-format only supports json".into());
+                }
+            }
             "--sherpa-lib" => {
                 cli.sherpa_lib = Some(PathBuf::from(
                     args.next().ok_or("--sherpa-lib requires a path")?,
@@ -248,6 +254,15 @@ fn run_playback_sweep(
     })
 }
 
+fn metrics(sample_rate: u32, num_samples: usize, duration_ms: u64, synthesis_ms: u64) -> SynthesisMetrics {
+    let rtf = (synthesis_ms as f64 * 1000.0 / duration_ms.max(1) as f64).round() / 1000.0;
+    SynthesisMetrics { sample_rate, num_samples, duration_ms, synthesis_ms, rtf }
+}
+
+fn vits_metrics(result: &VitsSynthResult) -> SynthesisMetrics {
+    metrics(result.sample_rate, result.num_samples, result.duration_ms, result.synthesis_ms)
+}
+
 fn main() -> ExitCode {
     let cli = match parse_cli() {
         Ok(Some(c)) => c,
@@ -269,7 +284,7 @@ fn main() -> ExitCode {
                 let mut cfg = VitsSubprocessConfig::new(py, script);
                 cfg.model_path = cli.vits_model.clone();
                 cfg.config_path = cli.vits_config.clone();
-                VitsServeClient::probe_paths(&cfg)
+                VitsServeClient::probe(cfg)
             }
             (None, _) => VitsStatus::MissingPython {
                 path: "(no --vits-python provided)".to_string(),
@@ -308,20 +323,7 @@ fn main() -> ExitCode {
                 let status = engine.status();
                 match engine.synthesize(&cli.sherpa_text, cli.sherpa_sid, 1.0) {
                     Ok(audio) => {
-                        let rtf = if audio.duration_ms > 0 {
-                            ((audio.synthesis_ms as f64) / (audio.duration_ms as f64) * 1000.0)
-                                .round()
-                                / 1000.0
-                        } else {
-                            0.0
-                        };
-                        let metrics = SynthesisMetrics {
-                            sample_rate: audio.sample_rate,
-                            num_samples: audio.samples.len(),
-                            duration_ms: audio.duration_ms,
-                            synthesis_ms: audio.synthesis_ms,
-                            rtf,
-                        };
+                        let metrics = metrics(audio.sample_rate, audio.samples.len(), audio.duration_ms, audio.synthesis_ms);
                         playback_wav = Some(("sherpa-onnx".to_string(), audio.to_wav_bytes()));
                         SherpaRunReport {
                             status,
@@ -370,57 +372,30 @@ fn main() -> ExitCode {
                     };
 
                     let t1 = client.synthesize_to_wav(&cli.vits_text, &out1, &params);
-                    let t2 = if t1.is_ok() {
-                        Some(client.synthesize_to_wav(&cli.vits_text, &out2, &params))
-                    } else {
-                        None
-                    };
-
                     let report = match t1 {
                         Ok(r1) => {
-                            let m1 = SynthesisMetrics {
-                                sample_rate: 22_050,
-                                num_samples: r1.wav_bytes.len().saturating_sub(44) / 2,
-                                duration_ms: r1.duration_ms,
-                                synthesis_ms: r1.synthesis_ms,
-                                rtf: if r1.duration_ms > 0 {
-                                    ((r1.synthesis_ms as f64) / (r1.duration_ms as f64) * 1000.0)
-                                        .round()
-                                        / 1000.0
-                                } else {
-                                    0.0
-                                },
-                            };
+                            let m1 = vits_metrics(&r1);
                             if playback_wav.is_none() {
                                 playback_wav = Some(("vits_subprocess".to_string(), r1.wav_bytes));
                             }
-                            let m2 = match t2 {
-                                Some(Ok(r2)) => Some(SynthesisMetrics {
-                                    sample_rate: 22_050,
-                                    num_samples: r2.wav_bytes.len().saturating_sub(44) / 2,
-                                    duration_ms: r2.duration_ms,
-                                    synthesis_ms: r2.synthesis_ms,
-                                    rtf: if r2.duration_ms > 0 {
-                                        ((r2.synthesis_ms as f64) / (r2.duration_ms as f64)
-                                            * 1000.0)
-                                            .round()
-                                            / 1000.0
-                                    } else {
-                                        0.0
-                                    },
-                                }),
-                                _ => None,
-                            };
-                            VitsRunReport {
-                                status: VitsStatus::Ready {
+                            let warm = client.synthesize_to_wav(&cli.vits_text, &out2, &params);
+                            let status = match &warm {
+                                Err(e) => e.to_status(),
+                                Ok(_) if worker_pid != client.worker_pid() => VitsStatus::StartupFailed {
+                                    reason: "worker restarted between turns".into(),
+                                },
+                                Ok(_) => VitsStatus::Ready {
                                     python_exe: py.display().to_string(),
                                     script_path: script.display().to_string(),
                                     model_path: ready_model,
                                 },
+                            };
+                            VitsRunReport {
+                                status,
                                 startup_ms: Some(startup_ms),
                                 worker_pid,
                                 turn1_cold_or_first: Some(m1),
-                                turn2_warm: m2,
+                                turn2_warm: warm.as_ref().ok().filter(|_| worker_pid == client.worker_pid()).map(vits_metrics),
                             }
                         }
                         Err(err) => VitsRunReport {
@@ -487,5 +462,12 @@ fn main() -> ExitCode {
         playback,
     };
     println!("{}", serde_json::to_string_pretty(&report).unwrap());
+    let sherpa_requested = cli.sherpa_model.is_some() || cli.sherpa_lib.is_some();
+    let vits_requested = cli.vits_python.is_some() || cli.vits_script.is_some()
+        || cli.vits_model.is_some() || cli.vits_config.is_some();
+    if (sherpa_requested && report.sherpa.synthesis.is_none())
+        || (vits_requested && report.vits.turn2_warm.is_none()) {
+        return ExitCode::FAILURE;
+    }
     ExitCode::SUCCESS
 }

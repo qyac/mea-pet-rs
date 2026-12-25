@@ -26,6 +26,8 @@ use wayland_client::globals::{registry_queue_init, GlobalListContents};
 use wayland_client::protocol::wl_buffer::WlBuffer;
 use wayland_client::protocol::wl_compositor::WlCompositor;
 use wayland_client::protocol::wl_output::WlOutput;
+use wayland_client::protocol::{wl_seat, wl_pointer};
+use crate::PointerEvent;
 use wayland_client::protocol::wl_region::WlRegion;
 use wayland_client::protocol::wl_registry::WlRegistry;
 use wayland_client::protocol::wl_shm::{self, Format, WlShm};
@@ -83,6 +85,58 @@ pub(crate) struct WaylandData {
     /// Set during the connect-phase roundtrip by the `wl_shm` format
     /// advertisement (the ABGR8888 auto-select precondition, §6.2).
     pub abgr: bool,
+    pointer: Option<wl_pointer::WlPointer>,
+    focus: Option<u64>,
+}
+
+impl WaylandData {
+    fn send_pointer(&self, event: PointerEvent) {
+        let Some(handle) = self.focus else { return };
+        guarded("pump:pointer", |b|{
+            if b.epoch != self.epoch || b.guard_ctx(handle).is_err() { return; }
+            if let Some(tx) = b.live_entry(handle).and_then(|e| e.ctx.pointer_tx.as_ref()) {
+                let _ = tx.send(event);
+            }
+        }, |_| ());
+    }
+}
+
+impl Dispatch<wl_seat::WlSeat, ()> for WaylandData {
+    fn event(data: &mut Self, seat: &wl_seat::WlSeat, event: wl_seat::Event, _: &(), conn: &Connection, qh: &QueueHandle<Self>) {
+        if let wl_seat::Event::Capabilities { capabilities: WEnum::Value(caps) } = event {
+            if caps.contains(wl_seat::Capability::Pointer) {
+                if data.pointer.is_none() { data.pointer = Some(seat.get_pointer(qh, ())); }
+            } else if let Some(pointer) = data.pointer.take() {
+                data.send_pointer(PointerEvent::Leave);
+                data.focus = None;
+                if pointer.version() >= 3 { pointer.release(); }
+            }
+            // A static surface may never commit another frame after a device hotplug.
+            let _ = conn.flush();
+        }
+    }
+}
+
+impl Dispatch<wl_pointer::WlPointer, ()> for WaylandData {
+    fn event(data: &mut Self, _: &wl_pointer::WlPointer, event: wl_pointer::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+        use wl_pointer::Event;
+        let motion = |x: f64, y: f64| PointerEvent::Motion {x:x.floor() as i32, y:y.floor() as i32};
+        match event {
+            Event::Enter { surface, surface_x, surface_y, .. } => {
+                data.focus = surface.data::<u64>().copied();
+                data.send_pointer(motion(surface_x, surface_y));
+            }
+            Event::Motion {surface_x, surface_y, ..} => data.send_pointer(motion(surface_x, surface_y)),
+            Event::Button {button, state: WEnum::Value(state), ..} => data.send_pointer(PointerEvent::Button {
+                code:button, pressed: state == wl_pointer::ButtonState::Pressed,
+            }),
+            Event::Leave {..} => {
+                data.send_pointer(PointerEvent::Leave);
+                data.focus = None;
+            }
+            _=>{}
+        }
+    }
 }
 
 impl Dispatch<WlRegistry, GlobalListContents> for WaylandData {
@@ -144,12 +198,12 @@ impl Dispatch<ZwlrLayerShellV1, ()> for WaylandData {
     }
 }
 
-impl Dispatch<WlSurface, ()> for WaylandData {
+impl Dispatch<WlSurface, u64> for WaylandData {
     fn event(
         _: &mut Self,
         _: &WlSurface,
         _: <WlSurface as Proxy>::Event,
-        _: &(),
+        _: &u64,
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
@@ -210,7 +264,14 @@ impl Dispatch<ZwlrLayerSurfaceV1, u64> for WaylandData {
             LayerEvent::Closed => {
                 guarded(
                     "pump:closed",
-                    move |b| b.apply_closed(epoch, handle),
+                    move |b| {
+                        if b.epoch == epoch {
+                            if let Some(tx) = b.live_entry(handle).and_then(|e|e.ctx.pointer_tx.as_ref()) {
+                                let _ = tx.send(PointerEvent::Closed);
+                            }
+                        }
+                        b.apply_closed(epoch, handle);
+                    },
                     |_| (),
                 );
             }
@@ -271,6 +332,8 @@ pub(crate) struct LayerCtx {
     /// §4.6: a new context starts click-through (empty input region),
     /// matching C. Python's `layer_set_click_through(ctx, 0)` opts back in.
     pub click_through: bool,
+    pub input_rects: Option<Vec<crate::InputRect>>,
+    pub pointer_tx: Option<std::sync::mpsc::Sender<PointerEvent>>,
     pub dead: bool,
     surface: Option<WlSurface>,
     layer: Option<ZwlrLayerSurfaceV1>,
@@ -297,6 +360,8 @@ impl LayerCtx {
             pos_y: y,
             configured: false,
             click_through: true,
+            input_rects: None,
+            pointer_tx: None,
             dead: false,
             surface: None,
             layer: None,
@@ -451,7 +516,13 @@ impl LayerCtx {
         let Some(surface) = &self.surface else { return };
         let region = compositor.create_region(qh, ());
         if !self.click_through {
-            region.add(0, 0, self.logical_w as i32, self.logical_h as i32);
+            if let Some(rects) = &self.input_rects {
+                for r in rects {
+                    if r.width > 0 && r.height > 0 { region.add(r.x, r.y, r.width, r.height); }
+                }
+            } else {
+                region.add(0, 0, self.logical_w as i32, self.logical_h as i32);
+            }
         }
         surface.set_input_region(Some(&region));
         region.destroy();
@@ -529,7 +600,10 @@ impl Core {
         let mut data = WaylandData {
             epoch: 0,
             abgr: false,
+            pointer: None,
+            focus: None,
         };
+        let _seat: Option<wl_seat::WlSeat> = globals.bind(&qh, 1..=7, ()).ok();
         // Version ranges: spec §6.1 step 1 (compositor ≤ 4) and §4.1
         // (layer-shell v1 is all we need); shm 1..=1 matches the probe
         // that took the L3 evidence.
@@ -630,7 +704,7 @@ impl LiveCore {
         x: i32,
         y: i32,
     ) -> (WlSurface, ZwlrLayerSurfaceV1) {
-        let surface = self.compositor.create_surface(&self.qh, ());
+        let surface = self.compositor.create_surface(&self.qh, handle);
         let layer = self.layer_shell.get_layer_surface(
             &surface,
             Option::<&WlOutput>::None,

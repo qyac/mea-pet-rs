@@ -77,6 +77,11 @@ impl From<crate::image_surface::SurfaceError> for WindowError {
 /// `LinuxWaylandLayer`). Gate 2 can plug an OpenGL Live2D renderer into this same
 /// contract while reusing [`AlphaHitMask`] and [`crate::interaction::InteractionStateMachine`].
 pub trait PetRenderer {
+    #[cfg(target_os = "linux")]
+    fn listen(&self, _tx: std::sync::mpsc::Sender<meapet_layer_shell::PointerEvent>) -> Result<(), WindowError> {
+        Ok(())
+    }
+
     fn backend_kind(&self) -> RenderBackendKind;
 
     /// Presents a premultiplied frame to the native window surface at `position`.

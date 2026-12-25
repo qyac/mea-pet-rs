@@ -59,6 +59,7 @@ dist/
 .vite/
 .turbo/
 *.tsbuildinfo
+apps/meapet-panel/src-tauri/gen/schemas/
 
 # OS & IDE junk
 .DS_Store

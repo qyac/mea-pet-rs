@@ -27,10 +27,8 @@ pub fn is_wayland_session() -> bool {
 /// Wayland `zwlr_layer_shell_v1` backend wrapping `meapet-layer-shell`.
 pub struct WaylandLayerBackend {
     surface: LayerSurface,
-    mask: AlphaHitMask,
     position: (i32, i32),
     size: (u32, u32),
-    standby_click_through: bool,
 }
 
 impl WaylandLayerBackend {
@@ -49,20 +47,45 @@ impl WaylandLayerBackend {
         )
         .map_err(|e| WindowError::Platform(e.to_string()))?;
 
-        // Default to interactive unless standby click-through is enabled.
-        let _ = surface.set_click_through(false);
+        // A static sprite only submits one frame. The bridge deliberately drops
+        // updates before the compositor acknowledges the initial configuration.
+        wait_for_size(&surface, (width, height))?;
+        set_silhouette(&surface, &initial_mask)?;
+        surface.set_click_through(false).map_err(|e| WindowError::Platform(e.to_string()))?;
 
         Ok(Self {
             surface,
-            mask: initial_mask,
             position: options.initial_position,
             size: (width, height),
-            standby_click_through: false,
         })
     }
 }
 
+fn set_silhouette(surface: &LayerSurface, mask: &AlphaHitMask) -> Result<(), WindowError> {
+    let rects = mask.to_rects().into_iter().map(|r| meapet_layer_shell::InputRect {
+        x:r.x, y:r.y, width:r.width as i32, height:r.height as i32,
+    }).collect();
+    surface.set_input_rects(rects).map_err(|e| WindowError::Platform(e.to_string()))
+}
+
+fn wait_for_size(surface: &LayerSurface, size: (u32, u32)) -> Result<(), WindowError> {
+    use std::time::{Instant, Duration};
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let actual = surface.logical_size().map_err(|e| WindowError::Platform(e.to_string()))?;
+        if actual == Some(size) { return Ok(()) }
+        if Instant::now() >= deadline {
+            return Err(WindowError::Platform(format!("Wayland configure expected {size:?}, got {actual:?}")));
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
 impl PetRenderer for WaylandLayerBackend {
+    fn listen(&self, tx: std::sync::mpsc::Sender<meapet_layer_shell::PointerEvent>) -> Result<(), WindowError> {
+        self.surface.listen(tx).map_err(|e| WindowError::Platform(e.to_string()))
+    }
+
     fn backend_kind(&self) -> RenderBackendKind {
         RenderBackendKind::LinuxWaylandLayer
     }
@@ -77,6 +100,7 @@ impl PetRenderer for WaylandLayerBackend {
                 .set_size(frame.width, frame.height)
                 .map_err(|e| WindowError::Platform(e.to_string()))?;
             self.size = (frame.width, frame.height);
+            wait_for_size(&self.surface, self.size)?;
         }
         if position != self.position {
             self.surface
@@ -100,14 +124,10 @@ impl PetRenderer for WaylandLayerBackend {
     }
 
     fn update_hit_mask(&mut self, mask: AlphaHitMask) -> Result<(), WindowError> {
-        self.mask = mask;
-        // NOTE: `meapet-layer-shell` currently exposes binary click-through (`set_click_through`).
-        // When per-rect `wl_region` support is added, `self.mask.to_rects()` feeds it directly.
-        Ok(())
+        set_silhouette(&self.surface, &mask)
     }
 
     fn set_standby_click_through(&mut self, enabled: bool) -> Result<(), WindowError> {
-        self.standby_click_through = enabled;
         self.surface
             .set_click_through(enabled)
             .map_err(|e| WindowError::Platform(e.to_string()))

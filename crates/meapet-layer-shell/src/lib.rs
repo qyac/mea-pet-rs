@@ -151,6 +151,23 @@ fn checked_rgba_len(width: u32, height: u32) -> Result<usize, LayerShellError> {
 /// Safe Rust entry point to the process-wide Wayland layer-shell bridge.
 pub struct LayerShell;
 
+/// Surface-local logical coordinates. Button codes use Linux evdev numbering.
+#[derive(Clone, Copy, Debug)]
+pub enum PointerEvent {
+    Motion { x: i32, y: i32 },
+    Button { code: u32, pressed: bool },
+    Leave,
+    Closed,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InputRect {
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub height: i32,
+}
+
 impl LayerShell {
     /// Returns `true` on Linux (where `zwlr_layer_shell_v1` is compiled in) and
     /// `false` on non-Linux platforms.
@@ -273,6 +290,34 @@ pub struct LayerSurface {
 }
 
 impl LayerSurface {
+    /// Replace the interactive silhouette. Standby temporarily overrides it with an empty region.
+    #[cfg(target_os = "linux")]
+    pub fn set_input_rects(&self, rects: Vec<InputRect>) -> Result<(), LayerShellError> {
+        use crate::state::{guarded, sticky_text, Phase};
+        guarded("LayerSurface::set_input_rects", |b|{
+            let h = self.handle.raw();
+            b.guard_ctx(h).map_err(|s| LayerShellError::OperationFailed(s.into()))?;
+            let ctx = &mut b.live_entry_mut(h).unwrap().ctx;
+            if ctx.input_rects.as_ref() == Some(&rects) { return Ok(()) }
+            ctx.input_rects = Some(rects);
+            if !ctx.click_through { b.refresh_input_region(h); }
+            if b.phase == Phase::Poisoned { return Err(LayerShellError::Internal(sticky_text())) }
+            Ok(())
+        }, |_| Err(LayerShellError::Internal(sticky_text())))
+    }
+
+    /// Forward events from this surface's Wayland connection to a UI event loop.
+    #[cfg(target_os = "linux")]
+    pub fn listen(&self, tx: std::sync::mpsc::Sender<PointerEvent>) -> Result<(), LayerShellError> {
+        use crate::state::{guarded, sticky_text};
+        guarded("LayerSurface::listen", |b|{
+            let h = self.handle.raw();
+            b.guard_ctx(h).map_err(|s| LayerShellError::OperationFailed(s.into()))?;
+            b.live_entry_mut(h).unwrap().ctx.pointer_tx = Some(tx);
+            Ok(())
+        }, |_| Err(LayerShellError::Internal(sticky_text())))
+    }
+
     /// Creates a new layer surface via [`LayerShell::create_surface`].
     pub fn new(width: u32, height: u32, x: i32, y: i32) -> Result<Self, LayerShellError> {
         let handle = LayerShell::create_surface(width, height, x, y)?;

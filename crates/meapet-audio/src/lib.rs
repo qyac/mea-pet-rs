@@ -143,6 +143,20 @@ impl Error for AudioError {}
 
 /// Parses a RIFF/WAVE byte slice to compute exact audio duration in milliseconds.
 pub fn parse_wav_duration_ms(wav_bytes: &[u8]) -> Result<u64, AudioError> {
+    Ok(parse_wav_info(wav_bytes)?.duration_ms)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WavInfo {
+    pub sample_rate: u32,
+    pub channels: u16,
+    /// Total interleaved samples, excluding RIFF metadata and padding.
+    pub num_samples: usize,
+    pub duration_ms: u64,
+}
+
+/// Read PCM and IEEE-float WAV headers, including optional fact/LIST chunks.
+pub fn parse_wav_info(wav_bytes: &[u8]) -> Result<WavInfo, AudioError> {
     if wav_bytes.len() < 44 || &wav_bytes[0..4] != b"RIFF" || &wav_bytes[8..12] != b"WAVE" {
         return Err(AudioError::DecodeFailed(
             "not a valid RIFF/WAVE header".to_string(),
@@ -150,8 +164,7 @@ pub fn parse_wav_duration_ms(wav_bytes: &[u8]) -> Result<u64, AudioError> {
     }
 
     let mut offset = 12usize;
-    let mut byte_rate: Option<u32> = None;
-    let mut fallback_byte_rate: Option<u64> = None;
+    let mut format = None;
     let mut data_size: Option<u32> = None;
 
     while offset + 8 <= wav_bytes.len() {
@@ -163,7 +176,9 @@ pub fn parse_wav_duration_ms(wav_bytes: &[u8]) -> Result<u64, AudioError> {
             wav_bytes[offset + 7],
         ]) as usize;
         let payload_start = offset + 8;
-        let payload_end = payload_start.saturating_add(chunk_size).min(wav_bytes.len());
+        let payload_end = payload_start.checked_add(chunk_size)
+            .filter(|&end| end <= wav_bytes.len())
+            .ok_or_else(|| AudioError::DecodeFailed("truncated WAV chunk".into()))?;
 
         if chunk_id == b"fmt " {
             if payload_end - payload_start < 16 {
@@ -171,40 +186,21 @@ pub fn parse_wav_duration_ms(wav_bytes: &[u8]) -> Result<u64, AudioError> {
                     "WAV fmt chunk shorter than 16 bytes".to_string(),
                 ));
             }
-            let channels =
-                u16::from_le_bytes([wav_bytes[payload_start + 2], wav_bytes[payload_start + 3]])
-                    as u64;
-            let sample_rate = u32::from_le_bytes([
-                wav_bytes[payload_start + 4],
-                wav_bytes[payload_start + 5],
-                wav_bytes[payload_start + 6],
-                wav_bytes[payload_start + 7],
-            ]) as u64;
-            let br = u32::from_le_bytes([
-                wav_bytes[payload_start + 8],
-                wav_bytes[payload_start + 9],
-                wav_bytes[payload_start + 10],
-                wav_bytes[payload_start + 11],
-            ]);
-            let bits_per_sample =
-                u16::from_le_bytes([wav_bytes[payload_start + 14], wav_bytes[payload_start + 15]])
-                    as u64;
-            if br > 0 {
-                byte_rate = Some(br);
+            let fmt = &wav_bytes[payload_start..payload_end];
+            let tag = u16::from_le_bytes([fmt[0],fmt[1]]);
+            let channels = u16::from_le_bytes([fmt[2],fmt[3]]);
+            let rate = u32::from_le_bytes(fmt[4..8].try_into().unwrap());
+            let align = u16::from_le_bytes([fmt[12],fmt[13]]);
+            let bits = u16::from_le_bytes([fmt[14],fmt[15]]);
+            if !matches!(tag, 1 | 3 | 0xfffe) || channels == 0 || rate == 0 || align == 0
+                || bits == 0 || channels.checked_mul(bits.div_ceil(8)) != Some(align) {
+                return Err(AudioError::DecodeFailed("invalid or unsupported WAV format".into()));
             }
-            let computed = channels
-                .saturating_mul(sample_rate)
-                .saturating_mul(bits_per_sample / 8);
-            if computed > 0 {
-                fallback_byte_rate = Some(computed);
-            }
+            format = Some((channels, rate, usize::from(align)));
         } else if chunk_id == b"data" {
-            let clamped = (payload_end - payload_start) as u32;
-            data_size = Some(clamped.min(chunk_size as u32));
-            if byte_rate.is_some() || fallback_byte_rate.is_some() {
-                break;
-            }
+            data_size = Some(chunk_size as u32);
         }
+        if format.is_some() && data_size.is_some() { break; }
 
         // RIFF chunks are 2-byte aligned.
         let padded = chunk_size.saturating_add(chunk_size & 1);
@@ -215,16 +211,14 @@ pub fn parse_wav_duration_ms(wav_bytes: &[u8]) -> Result<u64, AudioError> {
         offset = next;
     }
 
-    let rate = byte_rate
-        .map(u64::from)
-        .or(fallback_byte_rate)
-        .filter(|&r| r > 0)
-        .ok_or_else(|| AudioError::DecodeFailed("WAV missing valid fmt byte_rate".to_string()))?;
-    let bytes = data_size
-        .map(u64::from)
-        .ok_or_else(|| AudioError::DecodeFailed("WAV missing data chunk".to_string()))?;
-
-    Ok((bytes.saturating_mul(1000)) / rate)
+    let (channels, sample_rate, align) = format.ok_or_else(|| AudioError::DecodeFailed("WAV missing format".into()))?;
+    let bytes = data_size.ok_or_else(|| AudioError::DecodeFailed("WAV missing data".into()))? as usize;
+    if bytes == 0 || bytes % align != 0 {
+        return Err(AudioError::DecodeFailed("empty or incomplete WAV frames".into()));
+    }
+    let frames = bytes / align;
+    Ok(WavInfo { channels, sample_rate, num_samples: frames * usize::from(channels),
+        duration_ms: frames as u64 * 1000 / u64::from(sample_rate) })
 }
 
 /// Generates a gentle 16-bit mono PCM WAV sine wave with short fade-in/fade-out edges.

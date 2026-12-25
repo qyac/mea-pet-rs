@@ -297,7 +297,7 @@ impl X11ShapeBackend {
         }
 
         let size = (initial_mask.width(), initial_mask.height());
-        let mut backend = Self {
+        let backend = Self {
             display,
             xwindow,
             visual: attrs.visual,
@@ -439,8 +439,7 @@ impl PetRenderer for X11ShapeBackend {
             self.set_position(position.0, position.1)?;
         }
         self.size = (frame.width, frame.height);
-        self.cached_bgra = frame.premul_bgra.clone();
-        self.apply_input_shape();
+        self.cached_bgra.clone_from(&frame.premul_bgra);
         self.blit_cached_frame()
     }
 
