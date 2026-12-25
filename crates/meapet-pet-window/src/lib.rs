@@ -12,9 +12,15 @@ pub mod metrics;
 pub mod platform;
 pub mod renderer;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command};
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
+use meapet_protocol::{
+    default_endpoint_for_pid, make_pong, IpcServer, PanelCommand, PanelToPet, PetSnapshot,
+    PetToPanel,
+};
 use serde::Serialize;
 use winit::application::ApplicationHandler;
 use winit::dpi::{PhysicalPosition, PhysicalSize};
@@ -77,6 +83,13 @@ pub struct PetWindowConfig {
     pub exit_after_metrics: bool,
     /// Optional hook: exit cleanly on right-click (useful for manual smoke tests).
     pub right_click_quits: bool,
+    /// Enable the local dual-shell IPC server (default: true).
+    pub ipc_enabled: bool,
+    /// Optional explicit IPC endpoint name (defaults to `meapet-<pid>` when IPC is enabled).
+    pub ipc_endpoint: Option<String>,
+    /// Optional explicit path to the `meapet-panel` executable launched on double-click
+    /// (defaults to sibling `meapet-panel(.exe)` next to the current executable).
+    pub panel_bin: Option<PathBuf>,
 }
 
 impl PetWindowConfig {
@@ -98,6 +111,9 @@ impl PetWindowConfig {
             metrics_after_ms: None,
             exit_after_metrics: false,
             right_click_quits: false,
+            ipc_enabled: true,
+            ipc_endpoint: None,
+            panel_bin: None,
         }
     }
 
@@ -119,6 +135,9 @@ impl PetWindowConfig {
             metrics_after_ms: None,
             exit_after_metrics: false,
             right_click_quits: false,
+            ipc_enabled: true,
+            ipc_endpoint: None,
+            panel_bin: None,
         }
     }
 }
@@ -130,6 +149,10 @@ pub struct Gate1MetricsReport {
     pub sprite_path: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub live2d_fallback_reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ipc_endpoint: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ipc_address: Option<String>,
     pub alpha_threshold: u8,
     pub alpha_stats: AlphaStats,
     pub hit_mask_rect_count: usize,
@@ -159,6 +182,13 @@ enum RenderSource {
         next_frame_at: Instant,
         last_tick_at: Instant,
         hit_mask_counter: u32,
+    },
+}
+
+enum PetUserEvent {
+    IpcCommand {
+        request: PanelToPet,
+        reply_tx: mpsc::SyncSender<PetToPanel>,
     },
 }
 
@@ -269,8 +299,56 @@ pub fn run_pet_window(config: PetWindowConfig) -> Result<(), WindowError> {
 
     let hit_mask_rect_count = hit_mask.to_rects().len();
 
-    let event_loop = EventLoop::new().map_err(|e| WindowError::EventLoop(e.to_string()))?;
+    let event_loop = EventLoop::<PetUserEvent>::with_user_event()
+        .build()
+        .map_err(|e| WindowError::EventLoop(e.to_string()))?;
     event_loop.set_control_flow(ControlFlow::Wait);
+
+    let ipc_server = if config.ipc_enabled {
+        let ep = config
+            .ipc_endpoint
+            .clone()
+            .unwrap_or_else(|| default_endpoint_for_pid(std::process::id()));
+        let proxy = event_loop.create_proxy();
+        let server = IpcServer::bind(&ep, move |request| {
+            // Answer Ping immediately on the IPC thread for sub-millisecond RTT even while
+            // rendering Live2D frames.
+            if matches!(request.command, PanelCommand::Ping) {
+                return make_pong(&request);
+            }
+            let req_id = request.id;
+            let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+            if proxy
+                .send_event(PetUserEvent::IpcCommand { request, reply_tx })
+                .is_err()
+            {
+                return PetToPanel::CommandAck {
+                    id: req_id,
+                    ok: false,
+                    detail: "pet window event loop is closed".to_string(),
+                    state: PetSnapshot::default(),
+                };
+            }
+            match reply_rx.recv_timeout(Duration::from_secs(3)) {
+                Ok(reply) => reply,
+                Err(_) => PetToPanel::CommandAck {
+                    id: req_id,
+                    ok: false,
+                    detail: "timed out waiting for pet window UI thread".to_string(),
+                    state: PetSnapshot::default(),
+                },
+            }
+        })
+        .map_err(|e| WindowError::Platform(format!("failed to bind IPC server '{ep}': {e}")))?;
+        eprintln!(
+            "[pet-window] ipc_ready endpoint={} address={}",
+            server.endpoint(),
+            server.address()
+        );
+        Some(server)
+    } else {
+        None
+    };
 
     let interaction = InteractionStateMachine::new(InteractionConfig {
         drag_threshold_px: config.drag_threshold_px,
@@ -287,6 +365,12 @@ pub fn run_pet_window(config: PetWindowConfig) -> Result<(), WindowError> {
         interaction,
         window: None,
         backend: None,
+        ipc_server,
+        spawned_panel: None,
+        last_motion: None,
+        last_expression: None,
+        last_chat_text: None,
+        chat_count: 0,
         window_origin: ScreenPoint { x: 100, y: 100 },
         last_client_cursor: ClientPoint { x: 0, y: 0 },
         has_cursor_moved: false,
@@ -304,6 +388,10 @@ pub fn run_pet_window(config: PetWindowConfig) -> Result<(), WindowError> {
     event_loop
         .run_app(&mut app)
         .map_err(|e| WindowError::EventLoop(e.to_string()))?;
+
+    if let Some(server) = app.ipc_server.take() {
+        server.shutdown();
+    }
 
     if let Some(err) = app.fatal_error {
         return Err(err);
@@ -388,6 +476,12 @@ struct PetWindowApp {
     interaction: InteractionStateMachine,
     window: Option<Window>,
     backend: Option<Box<dyn PetRenderer>>,
+    ipc_server: Option<IpcServer>,
+    spawned_panel: Option<(Instant, Child)>,
+    last_motion: Option<String>,
+    last_expression: Option<String>,
+    last_chat_text: Option<String>,
+    chat_count: u64,
     window_origin: ScreenPoint,
     last_client_cursor: ClientPoint,
     has_cursor_moved: bool,
@@ -441,6 +535,280 @@ impl PetWindowApp {
         resolved
     }
 
+    fn render_mode_label(&self) -> &'static str {
+        match &self.source {
+            RenderSource::Static {
+                fallback_reason: Some(_),
+                ..
+            } => "sprite_fallback",
+            RenderSource::Static { .. } => "sprite",
+            #[cfg(feature = "live2d")]
+            RenderSource::Live2d { .. } => "live2d",
+        }
+    }
+
+    fn build_snapshot(&self) -> PetSnapshot {
+        #[cfg(feature = "live2d")]
+        let (motion, expression) = match &self.source {
+            RenderSource::Live2d { session, .. } => (
+                self.last_motion
+                    .clone()
+                    .or_else(|| session.active_motion().map(str::to_string)),
+                self.last_expression
+                    .clone()
+                    .or_else(|| session.active_expression().map(str::to_string)),
+            ),
+            RenderSource::Static { .. } => (self.last_motion.clone(), self.last_expression.clone()),
+        };
+        #[cfg(not(feature = "live2d"))]
+        let (motion, expression) = (self.last_motion.clone(), self.last_expression.clone());
+
+        PetSnapshot {
+            render_mode: self.render_mode_label().to_string(),
+            window_pos: [self.window_origin.x, self.window_origin.y],
+            window_size: [self.window_size.0, self.window_size.1],
+            standby_click_through: self.standby_click_through,
+            last_motion: motion,
+            last_expression: expression,
+            last_chat_text: self.last_chat_text.clone(),
+            chat_count: self.chat_count,
+        }
+    }
+
+    fn apply_motion(&mut self, group: &str, index: Option<i32>) -> Result<String, String> {
+        let label = match index {
+            Some(idx) if idx >= 0 => format!("{group}:{idx}"),
+            _ => group.to_string(),
+        };
+        match &mut self.source {
+            #[cfg(feature = "live2d")]
+            RenderSource::Live2d { session, .. } => match session.trigger_motion(group, index) {
+                Ok(started) => {
+                    self.last_motion = Some(started.clone());
+                    Ok(format!("live2d motion started: {started}"))
+                }
+                Err(err) => Err(err.to_string()),
+            },
+            RenderSource::Static { .. } => {
+                self.last_motion = Some(label.clone());
+                Ok(format!("recorded motion '{label}' (static sprite mode)"))
+            }
+        }
+    }
+
+    fn apply_expression(&mut self, name: &str) -> Result<String, String> {
+        match &mut self.source {
+            #[cfg(feature = "live2d")]
+            RenderSource::Live2d { session, .. } => match session.set_expression(name) {
+                Ok(()) => {
+                    self.last_expression = Some(name.to_string());
+                    Ok(format!("live2d expression applied: {name}"))
+                }
+                Err(err) => Err(err.to_string()),
+            },
+            RenderSource::Static { .. } => {
+                self.last_expression = Some(name.to_string());
+                Ok(format!("recorded expression '{name}' (static sprite mode)"))
+            }
+        }
+    }
+
+    fn summon_or_focus_panel(&mut self, reason: &str) {
+        let Some(ref server) = self.ipc_server else {
+            eprintln!("[pet-window] double_click ignored: IPC disabled (--no-ipc)");
+            return;
+        };
+
+        // If a panel is already connected, bring it to front over IPC (no duplicate panel).
+        if server.connected_clients() > 0 {
+            let delivered = server.broadcast_show_panel(reason);
+            eprintln!(
+                "[pet-window] summon_panel broadcast ShowPanel reason={reason} delivered={delivered}"
+            );
+            return;
+        }
+
+        // Avoid duplicate spawns if a panel child was just launched and is still starting up.
+        if let Some((launched_at, child)) = self.spawned_panel.as_mut() {
+            match child.try_wait() {
+                Ok(None) if launched_at.elapsed() < Duration::from_secs(3) => {
+                    eprintln!(
+                        "[pet-window] summon_panel skipped: panel pid={} still starting",
+                        child.id()
+                    );
+                    return;
+                }
+                Ok(None) => {
+                    // Process is running but has not connected; avoid spawning a second copy.
+                    eprintln!(
+                        "[pet-window] summon_panel: panel pid={} already running (awaiting IPC connect)",
+                        child.id()
+                    );
+                    return;
+                }
+                _ => {
+                    self.spawned_panel = None;
+                }
+            }
+        }
+
+        let current_exe = std::env::current_exe().ok();
+        let Some(panel_bin) = resolve_panel_binary(
+            self.config.panel_bin.as_deref(),
+            current_exe.as_deref(),
+        ) else {
+            eprintln!(
+                "[pet-window] summon_panel failed: meapet-panel binary not found (pass --panel-bin <path>)"
+            );
+            return;
+        };
+
+        let endpoint = server.endpoint().to_string();
+        match Command::new(&panel_bin)
+            .arg("--ipc-endpoint")
+            .arg(&endpoint)
+            .spawn()
+        {
+            Ok(child) => {
+                eprintln!(
+                    "[pet-window] spawned panel pid={} bin={} endpoint={}",
+                    child.id(),
+                    panel_bin.display(),
+                    endpoint
+                );
+                self.spawned_panel = Some((Instant::now(), child));
+            }
+            Err(err) => {
+                eprintln!(
+                    "[pet-window] failed to spawn panel '{}': {err}",
+                    panel_bin.display()
+                );
+            }
+        }
+    }
+
+    fn handle_ipc_command(
+        &mut self,
+        request: PanelToPet,
+        event_loop: &ActiveEventLoop,
+    ) -> PetToPanel {
+        let id = request.id;
+        match request.command {
+            PanelCommand::Ping => make_pong(&request),
+            PanelCommand::GetState => PetToPanel::StateSnapshot {
+                id,
+                state: self.build_snapshot(),
+            },
+            PanelCommand::SubmitChat {
+                text,
+                motion_group,
+                motion_index,
+            } => {
+                self.last_chat_text = Some(text.clone());
+                self.chat_count += 1;
+                eprintln!(
+                    "[pet-window] ipc_submit_chat id={id} count={} text={text:?}",
+                    self.chat_count
+                );
+                let mut ok = true;
+                let mut detail = format!("chat accepted (#{}): {} chars", self.chat_count, text.chars().count());
+                if let Some(group) = motion_group.filter(|g| !g.trim().is_empty()) {
+                    match self.apply_motion(&group, motion_index) {
+                        Ok(msg) => detail = format!("{detail}; {msg}"),
+                        Err(err) => {
+                            ok = false;
+                            detail = format!("{detail}; motion error: {err}");
+                        }
+                    }
+                }
+                PetToPanel::CommandAck {
+                    id,
+                    ok,
+                    detail,
+                    state: self.build_snapshot(),
+                }
+            }
+            PanelCommand::TriggerMotion { group, index } => {
+                let idx = if index >= 0 { Some(index) } else { None };
+                match self.apply_motion(&group, idx) {
+                    Ok(detail) => {
+                        eprintln!("[pet-window] ipc_trigger_motion id={id} {detail}");
+                        PetToPanel::CommandAck {
+                            id,
+                            ok: true,
+                            detail,
+                            state: self.build_snapshot(),
+                        }
+                    }
+                    Err(err) => {
+                        eprintln!("[pet-window] ipc_trigger_motion id={id} error={err}");
+                        PetToPanel::CommandAck {
+                            id,
+                            ok: false,
+                            detail: err,
+                            state: self.build_snapshot(),
+                        }
+                    }
+                }
+            }
+            PanelCommand::SetExpression { name } => match self.apply_expression(&name) {
+                Ok(detail) => {
+                    eprintln!("[pet-window] ipc_set_expression id={id} {detail}");
+                    PetToPanel::CommandAck {
+                        id,
+                        ok: true,
+                        detail,
+                        state: self.build_snapshot(),
+                    }
+                }
+                Err(err) => {
+                    eprintln!("[pet-window] ipc_set_expression id={id} error={err}");
+                    PetToPanel::CommandAck {
+                        id,
+                        ok: false,
+                        detail: err,
+                        state: self.build_snapshot(),
+                    }
+                }
+            },
+            PanelCommand::SetStandbyClickThrough { enabled } => {
+                self.standby_click_through = enabled;
+                let res = self
+                    .backend
+                    .as_mut()
+                    .map(|b| b.set_standby_click_through(enabled))
+                    .unwrap_or(Ok(()));
+                match res {
+                    Ok(()) => {
+                        eprintln!("[pet-window] ipc_standby_click_through id={id} enabled={enabled}");
+                        PetToPanel::CommandAck {
+                            id,
+                            ok: true,
+                            detail: format!("standby_click_through={enabled}"),
+                            state: self.build_snapshot(),
+                        }
+                    }
+                    Err(err) => PetToPanel::CommandAck {
+                        id,
+                        ok: false,
+                        detail: err.to_string(),
+                        state: self.build_snapshot(),
+                    },
+                }
+            }
+            PanelCommand::Shutdown => {
+                eprintln!("[pet-window] ipc_shutdown id={id}; exiting");
+                event_loop.exit();
+                PetToPanel::CommandAck {
+                    id,
+                    ok: true,
+                    detail: "shutting down".to_string(),
+                    state: self.build_snapshot(),
+                }
+            }
+        }
+    }
+
     fn handle_pet_events(&mut self, events: Vec<PetEvent>, event_loop: &ActiveEventLoop) {
         for event in events {
             match event {
@@ -478,6 +846,7 @@ impl PetWindowApp {
                         screen.x,
                         screen.y
                     );
+                    self.summon_or_focus_panel("pet_double_click");
                 }
                 PetEvent::RightClick {
                     client,
@@ -708,6 +1077,8 @@ impl PetWindowApp {
             render_mode,
             sprite_path: sprite_path_str,
             live2d_fallback_reason: fallback_reason,
+            ipc_endpoint: self.ipc_server.as_ref().map(|s| s.endpoint().to_string()),
+            ipc_address: self.ipc_server.as_ref().map(|s| s.address().to_string()),
             alpha_threshold: self.config.alpha_threshold,
             alpha_stats: self.alpha_stats,
             hit_mask_rect_count: self.hit_mask_rect_count,
@@ -732,7 +1103,16 @@ impl PetWindowApp {
     }
 }
 
-impl ApplicationHandler for PetWindowApp {
+impl ApplicationHandler<PetUserEvent> for PetWindowApp {
+    fn user_event(&mut self, event_loop: &ActiveEventLoop, event: PetUserEvent) {
+        match event {
+            PetUserEvent::IpcCommand { request, reply_tx } => {
+                let reply = self.handle_ipc_command(request, event_loop);
+                let _ = reply_tx.send(reply);
+            }
+        }
+    }
+
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.window.is_some() {
             return;
@@ -1013,9 +1393,66 @@ pub(crate) fn resolve_client_point(
     }
 }
 
+/// Resolves the `meapet-panel` binary path: uses explicit `--panel-bin` if provided,
+/// otherwise looks for a sibling `meapet-panel(.exe)` beside the current executable.
+pub(crate) fn resolve_panel_binary(
+    explicit: Option<&Path>,
+    current_exe: Option<&Path>,
+) -> Option<PathBuf> {
+    if let Some(p) = explicit {
+        return Some(p.to_path_buf());
+    }
+    let exe_dir = current_exe?.parent()?;
+    let bin_name = if cfg!(target_os = "windows") {
+        "meapet-panel.exe"
+    } else {
+        "meapet-panel"
+    };
+    let candidate = exe_dir.join(bin_name);
+    if candidate.is_file() {
+        Some(candidate)
+    } else {
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resolve_panel_binary_prefers_explicit_override() {
+        let explicit = PathBuf::from(r"C:\custom\meapet-panel.exe");
+        assert_eq!(
+            resolve_panel_binary(Some(&explicit), None),
+            Some(explicit)
+        );
+    }
+
+    #[test]
+    fn resolve_panel_binary_discovers_sibling_executable() {
+        let dir = std::env::temp_dir().join(format!(
+            "meapet_panel_sibling_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let current = dir.join("meapet-pet-window.exe");
+        let sibling_name = if cfg!(target_os = "windows") {
+            "meapet-panel.exe"
+        } else {
+            "meapet-panel"
+        };
+        let sibling = dir.join(sibling_name);
+        std::fs::write(&sibling, b"").expect("create dummy sibling");
+
+        assert_eq!(
+            resolve_panel_binary(None, Some(&current)),
+            Some(sibling.clone())
+        );
+
+        let _ = std::fs::remove_file(&sibling);
+        let _ = std::fs::remove_dir(&dir);
+    }
 
     #[test]
     fn resolve_client_point_prefers_native_then_moved_then_screen_delta() {

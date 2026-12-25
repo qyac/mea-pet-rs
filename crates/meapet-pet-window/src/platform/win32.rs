@@ -31,9 +31,10 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     GetCursorPos, GetWindowRect, SendMessageW, SetWindowPos, ShowWindow, UpdateLayeredWindow,
     GWL_EXSTYLE, HTCLIENT, HTTRANSPARENT, HWND_TOPMOST, STYLESTRUCT, SWP_FRAMECHANGED,
     SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SW_SHOWNOACTIVATE, ULW_ALPHA, WM_ERASEBKGND,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE, WM_NCDESTROY,
-    WM_NCHITTEST, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_STYLECHANGING, WS_EX_APPWINDOW, WS_EX_LAYERED,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_EX_WINDOWEDGE,
+    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE,
+    WM_NCDESTROY, WM_NCHITTEST, WM_RBUTTONDBLCLK, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_STYLECHANGING,
+    WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
+    WS_EX_WINDOWEDGE,
 };
 use winit::window::Window;
 
@@ -498,8 +499,10 @@ unsafe extern "system" fn pet_subclass_proc(
             WM_MOUSEMOVE
                 | WM_LBUTTONDOWN
                 | WM_LBUTTONUP
+                | WM_LBUTTONDBLCLK
                 | WM_RBUTTONDOWN
                 | WM_RBUTTONUP
+                | WM_RBUTTONDBLCLK
                 | WM_MBUTTONDOWN
                 | WM_MBUTTONUP
         )
@@ -510,6 +513,13 @@ unsafe extern "system" fn pet_subclass_proc(
         state.mouse_client_x.store(cx, Ordering::Relaxed);
         state.mouse_client_y.store(cy, Ordering::Relaxed);
         state.has_mouse_client.store(true, Ordering::Release);
+    }
+
+    // winit registers its Win32 class without CS_DBLCLKS (real OS double-clicks arrive as two
+    // WM_LBUTTONDOWN/UP pairs); normalize synthetic WM_LBUTTONDBLCLK into WM_LBUTTONDOWN so
+    // winit always delivers the second press to InteractionStateMachine.
+    if msg == WM_LBUTTONDBLCLK {
+        return DefSubclassProc(hwnd, WM_LBUTTONDOWN, wparam, lparam);
     }
 
     // Prevent winit or Windows from stripping WS_EX_LAYERED / WS_EX_TOPMOST on style updates.

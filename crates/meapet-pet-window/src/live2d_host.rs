@@ -1148,6 +1148,42 @@ mod runtime {
             self.frames_rendered
         }
 
+        pub fn active_motion(&self) -> Option<&str> {
+            self.active_motion.as_deref()
+        }
+
+        pub fn active_expression(&self) -> Option<&str> {
+            self.active_expression.as_deref()
+        }
+
+        /// Triggers an explicit Live2D motion group and optional index.
+        pub fn trigger_motion(
+            &mut self,
+            group: &str,
+            index: Option<i32>,
+        ) -> Result<String, WindowError> {
+            self.gl_ctx.make_current()?;
+            self.model
+                .start_motion(group, index, MotionPriority::Force)
+                .map_err(|e| WindowError::Platform(format!("start_motion('{group}'): {e}")))?;
+            let label = match index {
+                Some(idx) if idx >= 0 => format!("{group}:{idx}"),
+                _ => group.to_string(),
+            };
+            self.active_motion = Some(label.clone());
+            Ok(label)
+        }
+
+        /// Applies a named Live2D expression.
+        pub fn set_expression(&mut self, name: &str) -> Result<(), WindowError> {
+            self.gl_ctx.make_current()?;
+            self.model
+                .set_expression(name)
+                .map_err(|e| WindowError::Platform(format!("set_expression('{name}'): {e}")))?;
+            self.active_expression = Some(name.to_string());
+            Ok(())
+        }
+
         /// Triggers a Live2D motion corresponding to the clicked pet interaction zone.
         pub fn trigger_zone_motion(&mut self, zone: InteractionZone) {
             let group = match zone {

@@ -34,6 +34,9 @@ fn print_usage() {
            --exit-after-metrics       Exit cleanly immediately after printing metrics JSON\n\
            --smoke-test               Shortcut for --metrics-after-ms 3500 --exit-after-metrics\n\
            --right-click-quits        Exit cleanly on opaque right-click\n\
+           --ipc-endpoint <NAME>      Local IPC endpoint name (or env MEAPET_IPC_ENDPOINT; default: meapet-<pid>)\n\
+           --no-ipc                   Disable starting the local IPC server\n\
+           --panel-bin <PATH>         Path to meapet-panel binary launched on double-click (or env MEAPET_PANEL_BIN)\n\
            -h, --help                 Show this help message"
     );
 }
@@ -61,6 +64,13 @@ fn parse_args() -> Result<Option<PetWindowConfig>, String> {
     let mut metrics_after_ms: Option<u64> = None;
     let mut exit_after_metrics = false;
     let mut right_click_quits = false;
+    let mut ipc_enabled = true;
+    let mut ipc_endpoint: Option<String> = std::env::var("MEAPET_IPC_ENDPOINT")
+        .ok()
+        .filter(|v| !v.trim().is_empty());
+    let mut panel_bin: Option<PathBuf> = std::env::var_os("MEAPET_PANEL_BIN")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
 
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -180,6 +190,19 @@ fn parse_args() -> Result<Option<PetWindowConfig>, String> {
                 exit_after_metrics = true;
             }
             "--right-click-quits" => right_click_quits = true,
+            "--ipc-endpoint" => {
+                let val = args
+                    .next()
+                    .ok_or_else(|| "--ipc-endpoint requires an endpoint name".to_string())?;
+                ipc_endpoint = Some(val);
+            }
+            "--no-ipc" => ipc_enabled = false,
+            "--panel-bin" => {
+                let val = args
+                    .next()
+                    .ok_or_else(|| "--panel-bin requires a file path".to_string())?;
+                panel_bin = Some(PathBuf::from(val));
+            }
             other => {
                 return Err(format!("unknown argument '{other}' (use --help)"));
             }
@@ -218,6 +241,9 @@ fn parse_args() -> Result<Option<PetWindowConfig>, String> {
     config.metrics_after_ms = metrics_after_ms;
     config.exit_after_metrics = exit_after_metrics;
     config.right_click_quits = right_click_quits;
+    config.ipc_enabled = ipc_enabled;
+    config.ipc_endpoint = ipc_endpoint;
+    config.panel_bin = panel_bin;
 
     Ok(Some(config))
 }
