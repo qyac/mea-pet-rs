@@ -23,7 +23,7 @@ use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, SIZE, W
 use windows_sys::Win32::Graphics::Gdi::{
     ClientToScreen, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDC, ReleaseDC,
     ScreenToClient, SelectObject, AC_SRC_ALPHA, AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
-    BLENDFUNCTION, DIB_RGB_COLORS,
+    BLENDFUNCTION, DIB_RGB_COLORS, HBITMAP, HDC, HGDIOBJ,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
 use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
@@ -72,6 +72,31 @@ fn enforce_layered_ex_style(raw: u32, skip_taskbar: bool, standby_click_through:
     style
 }
 
+struct CachedLayeredDib {
+    mem_dc: HDC,
+    dib: HBITMAP,
+    prev_obj: HGDIOBJ,
+    bits_ptr: *mut u8,
+    width: u32,
+    height: u32,
+}
+
+impl Drop for CachedLayeredDib {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.mem_dc.is_null() {
+                if !self.prev_obj.is_null() {
+                    SelectObject(self.mem_dc, self.prev_obj);
+                }
+                if !self.dib.is_null() {
+                    DeleteObject(self.dib as HGDIOBJ);
+                }
+                DeleteDC(self.mem_dc);
+            }
+        }
+    }
+}
+
 /// Windows `WS_EX_LAYERED` + `UpdateLayeredWindow` transparent presenter.
 pub struct Win32LayeredBackend {
     hwnd: HWND,
@@ -79,6 +104,8 @@ pub struct Win32LayeredBackend {
     raw_ref_data: *const Win32SubclassState,
     skip_taskbar: bool,
     clip_visual_alpha: bool,
+    shown: bool,
+    cached_dib: Option<CachedLayeredDib>,
     last_position: (i32, i32),
     last_size: (u32, u32),
 }
@@ -137,9 +164,76 @@ impl Win32LayeredBackend {
             raw_ref_data,
             skip_taskbar: options.skip_taskbar,
             clip_visual_alpha: options.clip_visual_alpha,
+            shown: false,
+            cached_dib: None,
             last_position: options.initial_position,
             last_size,
         })
+    }
+
+    fn ensure_dib(
+        &mut self,
+        screen_dc: HDC,
+        width: u32,
+        height: u32,
+    ) -> Result<&mut CachedLayeredDib, WindowError> {
+        let needs_recreate = self
+            .cached_dib
+            .as_ref()
+            .is_none_or(|d| d.width != width || d.height != height);
+        if needs_recreate {
+            self.cached_dib = None;
+            unsafe {
+                let mem_dc = CreateCompatibleDC(screen_dc);
+                if mem_dc.is_null() {
+                    return Err(WindowError::Platform(
+                        "CreateCompatibleDC failed".to_string(),
+                    ));
+                }
+                let bmi = BITMAPINFO {
+                    bmiHeader: BITMAPINFOHEADER {
+                        biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                        biWidth: width as i32,
+                        // Negative height selects a top-down DIB matching image row order.
+                        biHeight: -(height as i32),
+                        biPlanes: 1,
+                        biBitCount: 32,
+                        biCompression: BI_RGB,
+                        biSizeImage: 0,
+                        biXPelsPerMeter: 0,
+                        biYPelsPerMeter: 0,
+                        biClrUsed: 0,
+                        biClrImportant: 0,
+                    },
+                    bmiColors: [std::mem::zeroed(); 1],
+                };
+                let mut bits_ptr: *mut core::ffi::c_void = ptr::null_mut();
+                let dib = CreateDIBSection(
+                    mem_dc,
+                    &bmi,
+                    DIB_RGB_COLORS,
+                    &mut bits_ptr,
+                    ptr::null_mut(),
+                    0,
+                );
+                if dib.is_null() || bits_ptr.is_null() {
+                    DeleteDC(mem_dc);
+                    return Err(WindowError::Platform(
+                        "CreateDIBSection failed".to_string(),
+                    ));
+                }
+                let prev_obj = SelectObject(mem_dc, dib as HGDIOBJ);
+                self.cached_dib = Some(CachedLayeredDib {
+                    mem_dc,
+                    dib,
+                    prev_obj,
+                    bits_ptr: bits_ptr.cast::<u8>(),
+                    width,
+                    height,
+                });
+            }
+        }
+        Ok(self.cached_dib.as_mut().expect("cached_dib initialized"))
     }
 
     fn apply_ex_style(&self, standby_click_through: bool) {
@@ -180,8 +274,10 @@ impl PetRenderer for Win32LayeredBackend {
             )));
         }
 
-        let standby = self.state.standby_click_through.load(Ordering::Relaxed);
-        self.apply_ex_style(standby);
+        if !self.shown {
+            let standby = self.state.standby_click_through.load(Ordering::Relaxed);
+            self.apply_ex_style(standby);
+        }
 
         let threshold = self
             .state
@@ -189,123 +285,82 @@ impl PetRenderer for Win32LayeredBackend {
             .read()
             .map(|m| m.threshold())
             .unwrap_or(crate::hit_mask::DEFAULT_ALPHA_THRESHOLD);
+        let clip_visual = self.clip_visual_alpha;
+        let hwnd = self.hwnd;
+        let already_shown = self.shown;
 
-        unsafe {
-            let screen_dc = GetDC(ptr::null_mut());
-            if screen_dc.is_null() {
-                return Err(WindowError::Platform("GetDC(NULL) returned null".to_string()));
-            }
-            let mem_dc = CreateCompatibleDC(screen_dc);
-            if mem_dc.is_null() {
-                ReleaseDC(ptr::null_mut(), screen_dc);
-                return Err(WindowError::Platform(
-                    "CreateCompatibleDC failed".to_string(),
-                ));
-            }
-
-            let bmi = BITMAPINFO {
-                bmiHeader: BITMAPINFOHEADER {
-                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                    biWidth: width,
-                    // Negative height selects a top-down DIB matching image row order.
-                    biHeight: -height,
-                    biPlanes: 1,
-                    biBitCount: 32,
-                    biCompression: BI_RGB,
-                    biSizeImage: 0,
-                    biXPelsPerMeter: 0,
-                    biYPelsPerMeter: 0,
-                    biClrUsed: 0,
-                    biClrImportant: 0,
-                },
-                bmiColors: [std::mem::zeroed(); 1],
-            };
-
-            let mut bits_ptr: *mut core::ffi::c_void = ptr::null_mut();
-            let dib = CreateDIBSection(
-                mem_dc,
-                &bmi,
-                DIB_RGB_COLORS,
-                &mut bits_ptr,
-                ptr::null_mut(),
-                0,
-            );
-            if dib.is_null() || bits_ptr.is_null() {
-                DeleteDC(mem_dc);
-                ReleaseDC(ptr::null_mut(), screen_dc);
-                return Err(WindowError::Platform(
-                    "CreateDIBSection failed".to_string(),
-                ));
-            }
-
-            let byte_len = frame.premul_bgra.len();
-            if self.clip_visual_alpha {
-                let dst = std::slice::from_raw_parts_mut(bits_ptr.cast::<u8>(), byte_len);
-                for (src_px, dst_px) in frame
-                    .premul_bgra
-                    .chunks_exact(4)
-                    .zip(dst.chunks_exact_mut(4))
-                {
-                    if src_px[3] <= threshold {
-                        dst_px.copy_from_slice(&[0, 0, 0, 0]);
-                    } else {
-                        dst_px.copy_from_slice(src_px);
-                    }
-                }
-            } else {
-                ptr::copy_nonoverlapping(
-                    frame.premul_bgra.as_ptr(),
-                    bits_ptr.cast::<u8>(),
-                    byte_len,
-                );
-            }
-
-            let prev_obj = SelectObject(mem_dc, dib);
-
-            let dst_pt = POINT {
-                x: position.0,
-                y: position.1,
-            };
-            let size = SIZE {
-                cx: width,
-                cy: height,
-            };
-            let src_pt = POINT { x: 0, y: 0 };
-            let blend = BLENDFUNCTION {
-                BlendOp: AC_SRC_OVER as u8,
-                BlendFlags: 0,
-                SourceConstantAlpha: 255,
-                AlphaFormat: AC_SRC_ALPHA as u8,
-            };
-
-            let ok = UpdateLayeredWindow(
-                self.hwnd,
-                screen_dc,
-                &dst_pt,
-                &size,
-                mem_dc,
-                &src_pt,
-                0,
-                &blend,
-                ULW_ALPHA,
-            );
-
-            // Release temporary GDI objects immediately after UpdateLayeredWindow copies
-            // the pixels into DWM's layered surface, keeping idle memory minimal.
-            SelectObject(mem_dc, prev_obj);
-            DeleteObject(dib);
-            DeleteDC(mem_dc);
-            ReleaseDC(ptr::null_mut(), screen_dc);
-
-            if ok == 0 {
-                return Err(WindowError::Platform(
-                    "UpdateLayeredWindow failed".to_string(),
-                ));
-            }
-            // Reveal window cleanly via Win32 ShowWindow without triggering winit's style reset.
-            ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
+        let screen_dc = unsafe { GetDC(ptr::null_mut()) };
+        if screen_dc.is_null() {
+            return Err(WindowError::Platform("GetDC(NULL) returned null".to_string()));
         }
 
+        let present_result = (|| -> Result<(), WindowError> {
+            let cached = self.ensure_dib(screen_dc, frame.width, frame.height)?;
+            let byte_len = frame.premul_bgra.len();
+            unsafe {
+                if clip_visual {
+                    let dst = std::slice::from_raw_parts_mut(cached.bits_ptr, byte_len);
+                    for (src_px, dst_px) in frame
+                        .premul_bgra
+                        .chunks_exact(4)
+                        .zip(dst.chunks_exact_mut(4))
+                    {
+                        if src_px[3] <= threshold {
+                            dst_px.copy_from_slice(&[0, 0, 0, 0]);
+                        } else {
+                            dst_px.copy_from_slice(src_px);
+                        }
+                    }
+                } else {
+                    ptr::copy_nonoverlapping(frame.premul_bgra.as_ptr(), cached.bits_ptr, byte_len);
+                }
+
+                let dst_pt = POINT {
+                    x: position.0,
+                    y: position.1,
+                };
+                let size = SIZE {
+                    cx: width,
+                    cy: height,
+                };
+                let src_pt = POINT { x: 0, y: 0 };
+                let blend = BLENDFUNCTION {
+                    BlendOp: AC_SRC_OVER as u8,
+                    BlendFlags: 0,
+                    SourceConstantAlpha: 255,
+                    AlphaFormat: AC_SRC_ALPHA as u8,
+                };
+
+                let ok = UpdateLayeredWindow(
+                    hwnd,
+                    screen_dc,
+                    &dst_pt,
+                    &size,
+                    cached.mem_dc,
+                    &src_pt,
+                    0,
+                    &blend,
+                    ULW_ALPHA,
+                );
+                if ok == 0 {
+                    return Err(WindowError::Platform(
+                        "UpdateLayeredWindow failed".to_string(),
+                    ));
+                }
+                if !already_shown {
+                    // Reveal window cleanly via Win32 ShowWindow without triggering winit's style reset.
+                    ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                }
+            }
+            Ok(())
+        })();
+
+        unsafe {
+            ReleaseDC(ptr::null_mut(), screen_dc);
+        }
+        present_result?;
+
+        self.shown = true;
         self.last_position = position;
         self.last_size = (frame.width, frame.height);
         Ok(())

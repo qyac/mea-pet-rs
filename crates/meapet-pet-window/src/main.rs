@@ -1,4 +1,5 @@
-//! CLI binary for Phase 0 Gate 1: native transparent pet window & click-through PoC.
+//! CLI binary for Phase 0 Gate 1 & Gate 2: native transparent pet window PoC
+//! (PNG/WebP sprite renderer + optional Live2D Cubism Native renderer).
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -8,23 +9,28 @@ use meapet_pet_window::{run_pet_window, PetWindowConfig};
 
 fn print_usage() {
     eprintln!(
-        "meapet-pet-window — Phase 0 Gate 1 transparent desktop pet window PoC\n\
+        "meapet-pet-window — Phase 0 Gate 1 & Gate 2 transparent desktop pet window PoC\n\
          \n\
          USAGE:\n\
            meapet-pet-window --sprite <PATH> [OPTIONS]\n\
+           meapet-pet-window --live2d <MODEL3.JSON> [--sprite <FALLBACK_PATH>] [OPTIONS]\n\
          \n\
          OPTIONS:\n\
-           --sprite <PATH>            Path to external alpha PNG or WebP sprite (or env MEAPET_SPRITE)\n\
-           --scale <FLOAT>            Scale factor (default: 1.0, e.g. 0.5)\n\
-           --width <PX>               Explicit target width (requires --height)\n\
-           --height <PX>              Explicit target height (requires --width)\n\
+           --sprite <PATH>            External alpha PNG/WebP sprite (or env MEAPET_SPRITE; also fallback for --live2d)\n\
+           --live2d <MODEL3.JSON>     External Live2D .model3.json (or env MEAPET_LIVE2D_MODEL; requires --features live2d)\n\
+           --fps <1-120>              Live2D target animation FPS (default: 60)\n\
+           --motion <GROUP[:INDEX]>   Initial Live2D motion (e.g. Idle:0, Angry:0)\n\
+           --expression <NAME>        Initial Live2D expression ID\n\
+           --scale <FLOAT>            Scale factor (default: 1.0)\n\
+           --width <PX>               Explicit target width (preserves aspect ratio if --height omitted)\n\
+           --height <PX>              Explicit target height (preserves aspect ratio if --width omitted)\n\
            --alpha-threshold <0-255>  Pixel alpha hit-test threshold (default: {DEFAULT_ALPHA_THRESHOLD})\n\
            --x <INT>                  Initial screen X coordinate\n\
            --y <INT>                  Initial screen Y coordinate\n\
            --drag-threshold <FLOAT>   Drag activation distance in px (default: 5.0)\n\
            --show-taskbar             Keep window in taskbar (default: hidden)\n\
            --clip-visual-alpha        Zero visual alpha for pixels <= threshold on Win32\n\
-           --metrics-after-ms <MS>    Sample idle CPU, RSS MB, HWND styles & WM_NCHITTEST after N ms\n\
+           --metrics-after-ms <MS>    Sample CPU, RSS MB, HWND styles, Live2D stats & WM_NCHITTEST after N ms\n\
            --exit-after-metrics       Exit cleanly immediately after printing metrics JSON\n\
            --smoke-test               Shortcut for --metrics-after-ms 3500 --exit-after-metrics\n\
            --right-click-quits        Exit cleanly on opaque right-click\n\
@@ -37,6 +43,12 @@ fn parse_args() -> Result<Option<PetWindowConfig>, String> {
     let mut sprite_path: Option<PathBuf> = std::env::var_os("MEAPET_SPRITE")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from);
+    let mut live2d_model_path: Option<PathBuf> = std::env::var_os("MEAPET_LIVE2D_MODEL")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    let mut fps: u32 = 60;
+    let mut motion: Option<String> = None;
+    let mut expression: Option<String> = None;
     let mut scale: f32 = 1.0;
     let mut width: Option<u32> = None;
     let mut height: Option<u32> = None;
@@ -61,6 +73,35 @@ fn parse_args() -> Result<Option<PetWindowConfig>, String> {
                     .next()
                     .ok_or_else(|| "--sprite requires a file path".to_string())?;
                 sprite_path = Some(PathBuf::from(val));
+            }
+            "--live2d" => {
+                let val = args
+                    .next()
+                    .ok_or_else(|| "--live2d requires a .model3.json path".to_string())?;
+                live2d_model_path = Some(PathBuf::from(val));
+            }
+            "--fps" => {
+                let val = args
+                    .next()
+                    .ok_or_else(|| "--fps requires an integer (1..=120)".to_string())?;
+                fps = val
+                    .parse::<u32>()
+                    .map_err(|_| format!("invalid --fps '{val}'"))?;
+                if fps == 0 || fps > 120 {
+                    return Err("--fps must be between 1 and 120".to_string());
+                }
+            }
+            "--motion" => {
+                let val = args
+                    .next()
+                    .ok_or_else(|| "--motion requires a group name (e.g. Idle:0)".to_string())?;
+                motion = Some(val);
+            }
+            "--expression" => {
+                let val = args
+                    .next()
+                    .ok_or_else(|| "--expression requires an expression name".to_string())?;
+                expression = Some(val);
             }
             "--scale" => {
                 let val = args
@@ -145,15 +186,12 @@ fn parse_args() -> Result<Option<PetWindowConfig>, String> {
         }
     }
 
-    let sprite_path = sprite_path.ok_or_else(|| {
-        "missing sprite path: pass --sprite <path> or set MEAPET_SPRITE".to_string()
-    })?;
-
-    let target_size = match (width, height) {
-        (Some(w), Some(h)) => Some((w, h)),
-        (None, None) => None,
-        _ => return Err("--width and --height must be provided together".to_string()),
-    };
+    if sprite_path.is_none() && live2d_model_path.is_none() {
+        return Err(
+            "missing input: pass --sprite <path> or --live2d <model3.json> (or set MEAPET_SPRITE / MEAPET_LIVE2D_MODEL)"
+                .to_string(),
+        );
+    }
 
     let initial_position = match (pos_x, pos_y) {
         (Some(x), Some(y)) => Some((x, y)),
@@ -161,9 +199,17 @@ fn parse_args() -> Result<Option<PetWindowConfig>, String> {
         _ => return Err("--x and --y must be provided together".to_string()),
     };
 
-    let mut config = PetWindowConfig::new(sprite_path);
+    let mut config = if let Some(model) = live2d_model_path {
+        PetWindowConfig::new_live2d(model, sprite_path)
+    } else {
+        PetWindowConfig::new(sprite_path.expect("checked above"))
+    };
+    config.fps = fps;
+    config.motion = motion;
+    config.expression = expression;
     config.scale = scale;
-    config.target_size = target_size;
+    config.width = width;
+    config.height = height;
     config.alpha_threshold = alpha_threshold;
     config.initial_position = initial_position;
     config.drag_threshold_px = drag_threshold_px;

@@ -1,11 +1,13 @@
 //! Native transparent frameless desktop pet window with pixel-alpha click-through,
-//! smooth drag vs pat/click disambiguation, and reliable right-click handling.
+//! smooth drag vs pat/click disambiguation, reliable right-click handling, and optional
+//! Live2D Cubism Native rendering (`feature = "live2d"`).
 //!
-//! Phase 0 Gate 1 deliverable for MeaPet PC Rust rewrite.
+//! Phase 0 Gate 1 & Gate 2 deliverable for MeaPet PC Rust rewrite.
 
 pub mod hit_mask;
 pub mod image_surface;
 pub mod interaction;
+pub mod live2d_host;
 pub mod metrics;
 pub mod platform;
 pub mod renderer;
@@ -26,24 +28,37 @@ use crate::image_surface::{AlphaStats, PremultipliedFrame};
 use crate::interaction::{
     ClientPoint, InteractionConfig, InteractionStateMachine, PetEvent, PointerButton, ScreenPoint,
 };
+use crate::live2d_host::Live2dMetricsReport;
+#[cfg(feature = "live2d")]
+use crate::live2d_host::{GazeTracker, Live2dSession};
 use crate::metrics::{sample_memory, CpuSampler, MemoryMetrics};
 use crate::platform::{
     attach_backend, global_cursor_position, set_pointer_capture, window_screen_origin,
     BackendAttachOptions,
 };
-use crate::renderer::{HitTestProbeReport, NativeWindowInfo, PetRenderer, WindowError};
 #[cfg(not(target_os = "windows"))]
 use crate::renderer::RenderBackendKind;
+use crate::renderer::{HitTestProbeReport, NativeWindowInfo, PetRenderer, WindowError};
 
 /// Runtime configuration for launching the native desktop pet window.
 #[derive(Clone, Debug)]
 pub struct PetWindowConfig {
-    /// Path to an external alpha PNG or WebP sprite (never bundled in repo).
-    pub sprite_path: PathBuf,
-    /// Scale multiplier applied to sprite dimensions (ignored if `target_size` is set).
+    /// Path to an external alpha PNG or WebP sprite (standalone or fallback when `--live2d` fails).
+    pub sprite_path: Option<PathBuf>,
+    /// Optional path to an external Live2D `.model3.json` (requires `--features live2d`).
+    pub live2d_model_path: Option<PathBuf>,
+    /// Target Live2D animation FPS (clamped to `1..=120`, default `60`).
+    pub fps: u32,
+    /// Optional initial Live2D motion (`Group` or `Group:Index`, e.g. `Idle:0`, `Angry:0`).
+    pub motion: Option<String>,
+    /// Optional initial Live2D expression ID.
+    pub expression: Option<String>,
+    /// Scale multiplier applied to sprite or default Live2D dimensions.
     pub scale: f32,
-    /// Explicit `(width, height)` override in physical pixels.
-    pub target_size: Option<(u32, u32)>,
+    /// Explicit width override in physical pixels (preserves aspect ratio when height is omitted).
+    pub width: Option<u32>,
+    /// Explicit height override in physical pixels (preserves aspect ratio when width is omitted).
+    pub height: Option<u32>,
     /// Pixels with `alpha > alpha_threshold` capture input; `alpha <= alpha_threshold` click through.
     pub alpha_threshold: u8,
     /// Optional initial screen position `(x, y)`. Defaults to bottom-right of primary monitor.
@@ -55,8 +70,8 @@ pub struct PetWindowConfig {
     /// Zero visual alpha for pixels <= `alpha_threshold` in the Win32 layered DIB (default = false
     /// to preserve full anti-aliasing smoothness while `alpha == 0` clicks through cross-process).
     pub clip_visual_alpha: bool,
-    /// Optional timer (ms) after startup to sample RSS, idle CPU %, native window styles, and
-    /// run a live `WM_NCHITTEST` probe, emitting a JSON report to stdout.
+    /// Optional timer (ms) after startup to sample RSS, CPU %, native window styles, Live2D stats,
+    /// and run a live `WM_NCHITTEST` probe, emitting a JSON report to stdout.
     pub metrics_after_ms: Option<u64>,
     /// Exit cleanly right after printing the `--metrics-after-ms` report.
     pub exit_after_metrics: bool,
@@ -67,9 +82,35 @@ pub struct PetWindowConfig {
 impl PetWindowConfig {
     pub fn new(sprite_path: PathBuf) -> Self {
         Self {
-            sprite_path,
+            sprite_path: Some(sprite_path),
+            live2d_model_path: None,
+            fps: 60,
+            motion: None,
+            expression: None,
             scale: 1.0,
-            target_size: None,
+            width: None,
+            height: None,
+            alpha_threshold: DEFAULT_ALPHA_THRESHOLD,
+            initial_position: None,
+            drag_threshold_px: 5.0,
+            skip_taskbar: true,
+            clip_visual_alpha: false,
+            metrics_after_ms: None,
+            exit_after_metrics: false,
+            right_click_quits: false,
+        }
+    }
+
+    pub fn new_live2d(model_path: PathBuf, fallback_sprite: Option<PathBuf>) -> Self {
+        Self {
+            sprite_path: fallback_sprite,
+            live2d_model_path: Some(model_path),
+            fps: 60,
+            motion: None,
+            expression: None,
+            scale: 1.0,
+            width: None,
+            height: None,
             alpha_threshold: DEFAULT_ALPHA_THRESHOLD,
             initial_position: None,
             drag_threshold_px: 5.0,
@@ -85,7 +126,10 @@ impl PetWindowConfig {
 /// Structured metrics and live self-check report emitted by `--metrics-after-ms` / `--smoke-test`.
 #[derive(Clone, Debug, Serialize)]
 pub struct Gate1MetricsReport {
+    pub render_mode: String,
     pub sprite_path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub live2d_fallback_reason: Option<String>,
     pub alpha_threshold: u8,
     pub alpha_stats: AlphaStats,
     pub hit_mask_rect_count: usize,
@@ -96,38 +140,151 @@ pub struct Gate1MetricsReport {
     pub memory: MemoryMetrics,
     pub native_window: NativeWindowInfo,
     pub live_hit_test: Option<HitTestProbeReport>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub live2d: Option<Live2dMetricsReport>,
     pub budget_rss_under_40mb: bool,
     pub budget_idle_cpu_under_2pct: bool,
+}
+
+enum RenderSource {
+    Static {
+        frame: PremultipliedFrame,
+        sprite_path: PathBuf,
+        fallback_reason: Option<String>,
+    },
+    #[cfg(feature = "live2d")]
+    Live2d {
+        session: Box<Live2dSession>,
+        frame_interval: Duration,
+        next_frame_at: Instant,
+        last_tick_at: Instant,
+        hit_mask_counter: u32,
+    },
 }
 
 /// Runs the native transparent pet window event loop until closed (`Esc`, close request, or
 /// `--exit-after-metrics`).
 pub fn run_pet_window(config: PetWindowConfig) -> Result<(), WindowError> {
     let start_time = Instant::now();
-    let frame = PremultipliedFrame::load_from_path(
-        &config.sprite_path,
-        config.scale,
-        config.target_size,
-    )?;
-    let hit_mask = AlphaHitMask::from_rgba(
-        &frame.straight_rgba,
-        frame.width,
-        frame.height,
-        config.alpha_threshold,
-    );
-    let alpha_stats = frame.alpha_stats(config.alpha_threshold);
+    let mut fallback_reason: Option<String> = None;
+
+    #[cfg(feature = "live2d")]
+    let live2d_attempt: Option<Live2dSession> = if let Some(ref model_path) =
+        config.live2d_model_path
+    {
+        let need_straight_rgba = cfg!(target_os = "linux");
+        match Live2dSession::new(
+            model_path,
+            config.scale,
+            config.width,
+            config.height,
+            config.fps,
+            config.motion.as_deref(),
+            config.expression.as_deref(),
+            need_straight_rgba,
+        ) {
+            Ok(mut session) => {
+                // Render initial frame synchronously so window dimensions, alpha stats, and
+                // hit-test mask are populated before the window becomes visible.
+                if let Err(err) = session.render_frame(1.0 / 60.0, None) {
+                    let msg = format!("initial Live2D frame failed: {err}");
+                    eprintln!("[pet-window] live2d_load_failed: {msg}");
+                    if config.sprite_path.is_some() {
+                        fallback_reason = Some(msg);
+                        None
+                    } else {
+                        return Err(WindowError::Platform(msg));
+                    }
+                } else {
+                    Some(session)
+                }
+            }
+            Err(err) => {
+                let msg = err.to_string();
+                eprintln!("[pet-window] live2d_load_failed: {msg}");
+                if config.sprite_path.is_some() {
+                    fallback_reason = Some(msg);
+                    None
+                } else {
+                    return Err(err);
+                }
+            }
+        }
+    } else {
+        None
+    };
+
+    #[cfg(not(feature = "live2d"))]
+    if config.live2d_model_path.is_some() {
+        let msg = "Live2D support is disabled in this build (rebuild with --features live2d)"
+            .to_string();
+        eprintln!("[pet-window] live2d_load_failed: {msg}");
+        if config.sprite_path.is_some() {
+            fallback_reason = Some(msg);
+        } else {
+            return Err(WindowError::Platform(msg));
+        }
+    }
+
+    let (source, initial_size, hit_mask, alpha_stats) = {
+        #[cfg(feature = "live2d")]
+        if let Some(session) = live2d_attempt {
+            let (w, h) = session.dimensions();
+            let hit_mask = AlphaHitMask::from_rgba(
+                &session.frame().premul_bgra,
+                w,
+                h,
+                config.alpha_threshold,
+            );
+            let alpha_stats = alpha_stats_from_4bpp(
+                &session.frame().premul_bgra,
+                w,
+                h,
+                config.alpha_threshold,
+            );
+            let fps = config.fps.clamp(1, 120);
+            let interval = Duration::from_secs_f64(1.0 / f64::from(fps));
+            let now = Instant::now();
+            (
+                RenderSource::Live2d {
+                    session: Box::new(session),
+                    frame_interval: interval,
+                    next_frame_at: now + interval,
+                    last_tick_at: now,
+                    hit_mask_counter: 0,
+                },
+                (w, h),
+                hit_mask,
+                alpha_stats,
+            )
+        } else {
+            load_static_source(&config, fallback_reason)?
+        }
+
+        #[cfg(not(feature = "live2d"))]
+        {
+            load_static_source(&config, fallback_reason)?
+        }
+    };
+
     let hit_mask_rect_count = hit_mask.to_rects().len();
 
     let event_loop = EventLoop::new().map_err(|e| WindowError::EventLoop(e.to_string()))?;
     event_loop.set_control_flow(ControlFlow::Wait);
 
+    let interaction = InteractionStateMachine::new(InteractionConfig {
+        drag_threshold_px: config.drag_threshold_px,
+        ..InteractionConfig::default()
+    });
+
     let mut app = PetWindowApp {
         config,
-        frame,
+        source,
+        window_size: initial_size,
         hit_mask,
         alpha_stats,
         hit_mask_rect_count,
-        interaction: InteractionStateMachine::new(InteractionConfig::default()),
+        interaction,
         window: None,
         backend: None,
         window_origin: ScreenPoint { x: 100, y: 100 },
@@ -143,10 +300,6 @@ pub fn run_pet_window(config: PetWindowConfig) -> Result<(), WindowError> {
         metrics_emitted: false,
         fatal_error: None,
     };
-    app.interaction = InteractionStateMachine::new(InteractionConfig {
-        drag_threshold_px: app.config.drag_threshold_px,
-        ..InteractionConfig::default()
-    });
 
     event_loop
         .run_app(&mut app)
@@ -158,9 +311,77 @@ pub fn run_pet_window(config: PetWindowConfig) -> Result<(), WindowError> {
     Ok(())
 }
 
+fn load_static_source(
+    config: &PetWindowConfig,
+    fallback_reason: Option<String>,
+) -> Result<(RenderSource, (u32, u32), AlphaHitMask, AlphaStats), WindowError> {
+    let sprite_path = config.sprite_path.clone().ok_or_else(|| {
+        WindowError::Platform("missing sprite path: pass --sprite <path> or --live2d <model3.json>".to_string())
+    })?;
+    if let Some(ref reason) = fallback_reason {
+        eprintln!(
+            "[pet-window] falling back to static sprite '{}' (reason: {reason})",
+            sprite_path.display()
+        );
+    }
+    let frame = PremultipliedFrame::load_from_path_with_dims(
+        &sprite_path,
+        config.scale,
+        config.width,
+        config.height,
+    )?;
+    let size = (frame.width, frame.height);
+    let hit_mask = AlphaHitMask::from_rgba(
+        &frame.straight_rgba,
+        frame.width,
+        frame.height,
+        config.alpha_threshold,
+    );
+    let alpha_stats = frame.alpha_stats(config.alpha_threshold);
+    Ok((
+        RenderSource::Static {
+            frame,
+            sprite_path,
+            fallback_reason,
+        },
+        size,
+        hit_mask,
+        alpha_stats,
+    ))
+}
+
+#[cfg(feature = "live2d")]
+fn alpha_stats_from_4bpp(pixels: &[u8], width: u32, height: u32, threshold: u8) -> AlphaStats {
+    let mut fully_transparent = 0usize;
+    let mut semi_transparent = 0usize;
+    let mut fully_opaque = 0usize;
+    let mut above_threshold = 0usize;
+    for px in pixels.chunks_exact(4) {
+        let a = px[3];
+        match a {
+            0 => fully_transparent += 1,
+            255 => fully_opaque += 1,
+            _ => semi_transparent += 1,
+        }
+        if a > threshold {
+            above_threshold += 1;
+        }
+    }
+    AlphaStats {
+        width,
+        height,
+        total_pixels: (width as usize) * (height as usize),
+        fully_transparent,
+        semi_transparent,
+        fully_opaque,
+        above_threshold,
+    }
+}
+
 struct PetWindowApp {
     config: PetWindowConfig,
-    frame: PremultipliedFrame,
+    source: RenderSource,
+    window_size: (u32, u32),
     hit_mask: AlphaHitMask,
     alpha_stats: AlphaStats,
     hit_mask_rect_count: usize,
@@ -190,8 +411,8 @@ impl PetWindowApp {
             let mon_pos = monitor.position();
             let mon_size = monitor.size();
             let margin = 48i32;
-            let x = mon_pos.x + (mon_size.width as i32) - (self.frame.width as i32) - margin;
-            let y = mon_pos.y + (mon_size.height as i32) - (self.frame.height as i32) - margin;
+            let x = mon_pos.x + (mon_size.width as i32) - (self.window_size.0 as i32) - margin;
+            let y = mon_pos.y + (mon_size.height as i32) - (self.window_size.1 as i32) - margin;
             return (x.max(mon_pos.x), y.max(mon_pos.y));
         }
         (120, 120)
@@ -237,6 +458,12 @@ impl PetWindowApp {
                         screen.x,
                         screen.y
                     );
+                    #[cfg(feature = "live2d")]
+                    if button == PointerButton::Left {
+                        if let RenderSource::Live2d { session, .. } = &mut self.source {
+                            session.trigger_zone_motion(zone);
+                        }
+                    }
                 }
                 PetEvent::DoubleClick {
                     client,
@@ -306,39 +533,126 @@ impl PetWindowApp {
         }
     }
 
-    fn check_metrics_schedule(&mut self, event_loop: &ActiveEventLoop) {
-        if self.metrics_emitted {
-            return;
+    #[cfg(feature = "live2d")]
+    fn tick_live2d_if_due(&mut self, now: Instant) -> Option<Instant> {
+        let RenderSource::Live2d {
+            session,
+            frame_interval,
+            next_frame_at,
+            last_tick_at,
+            hit_mask_counter,
+        } = &mut self.source
+        else {
+            return None;
+        };
+
+        if now < *next_frame_at {
+            return Some(*next_frame_at);
         }
+
+        let dt = now
+            .saturating_duration_since(*last_tick_at)
+            .as_secs_f32()
+            .clamp(1.0 / 240.0, 0.1);
+        *last_tick_at = now;
+        let next = now + *frame_interval;
+        *next_frame_at = next;
+
+        // Global cursor mouse-follow (works even when cursor is outside the pet window).
+        let gaze_target = if !self.interaction.is_dragging() {
+            global_cursor_position().map(|cursor| {
+                let (w, h) = session.dimensions();
+                GazeTracker::normalize_screen_cursor(
+                    cursor.x,
+                    cursor.y,
+                    self.window_origin.x,
+                    self.window_origin.y,
+                    w,
+                    h,
+                )
+            })
+        } else {
+            None
+        };
+
+        if let Err(err) = session.render_frame(dt, gaze_target) {
+            eprintln!("[pet-window] live2d render_frame error: {err}");
+            return Some(next);
+        }
+
+        if let Some(backend) = self.backend.as_mut() {
+            if let Err(err) =
+                backend.present(session.frame(), (self.window_origin.x, self.window_origin.y))
+            {
+                eprintln!("[pet-window] live2d present error: {err}");
+            }
+
+            // Refresh dynamic pixel-alpha hit mask at ~20 Hz (every 3rd frame) so click-through
+            // tracks model sway/motions with negligible CPU overhead.
+            *hit_mask_counter = hit_mask_counter.wrapping_add(1);
+            if (*hit_mask_counter) % 3 == 0 {
+                let (w, h) = session.dimensions();
+                let new_mask = AlphaHitMask::from_rgba(
+                    &session.frame().premul_bgra,
+                    w,
+                    h,
+                    self.config.alpha_threshold,
+                );
+                let _ = backend.update_hit_mask(new_mask.clone());
+                self.hit_mask = new_mask;
+            }
+        }
+
+        Some(next)
+    }
+
+    fn update_wait_schedule(&mut self, event_loop: &ActiveEventLoop) {
         let now = Instant::now();
+        let mut earliest_deadline: Option<Instant> = None;
 
-        if self.cpu_sampler.is_none() {
-            if let Some(settle) = self.settle_deadline {
-                if now >= settle {
-                    self.cpu_sampler = Some(CpuSampler::start());
+        #[cfg(feature = "live2d")]
+        if let Some(next_frame) = self.tick_live2d_if_due(now) {
+            earliest_deadline = Some(next_frame);
+        }
+
+        if !self.metrics_emitted {
+            if self.cpu_sampler.is_none() {
+                if let Some(settle) = self.settle_deadline {
+                    if now >= settle {
+                        self.cpu_sampler = Some(CpuSampler::start());
+                    } else {
+                        earliest_deadline = Some(match earliest_deadline {
+                            Some(cur) => cur.min(settle),
+                            None => settle,
+                        });
+                    }
+                }
+            }
+
+            if let Some(deadline) = self.metrics_deadline {
+                if now >= deadline {
+                    self.emit_metrics_report();
+                    self.metrics_emitted = true;
+                    if self.config.exit_after_metrics {
+                        event_loop.exit();
+                        return;
+                    }
                 } else {
-                    event_loop.set_control_flow(ControlFlow::WaitUntil(settle));
-                    return;
+                    earliest_deadline = Some(match earliest_deadline {
+                        Some(cur) => cur.min(deadline),
+                        None => deadline,
+                    });
                 }
             }
         }
 
-        if let Some(deadline) = self.metrics_deadline {
-            if now >= deadline {
-                self.emit_metrics_report();
-                self.metrics_emitted = true;
-                if self.config.exit_after_metrics {
-                    event_loop.exit();
-                } else {
-                    event_loop.set_control_flow(ControlFlow::Wait);
-                }
-            } else {
-                event_loop.set_control_flow(ControlFlow::WaitUntil(deadline));
-            }
+        match earliest_deadline {
+            Some(ts) => event_loop.set_control_flow(ControlFlow::WaitUntil(ts)),
+            None => event_loop.set_control_flow(ControlFlow::Wait),
         }
     }
 
-    fn emit_metrics_report(&self) {
+    fn emit_metrics_report(&mut self) {
         let (idle_cpu_percent, cpu_sample_window_ms) = self
             .cpu_sampler
             .as_ref()
@@ -359,8 +673,41 @@ impl PetWindowApp {
             _ => 0,
         };
 
+        let (render_mode, sprite_path_str, fallback_reason, live2d_report) = match &self.source {
+            RenderSource::Static {
+                sprite_path,
+                fallback_reason,
+                ..
+            } => (
+                if fallback_reason.is_some() {
+                    "sprite_fallback".to_string()
+                } else {
+                    "sprite".to_string()
+                },
+                sprite_path.display().to_string(),
+                fallback_reason.clone(),
+                None,
+            ),
+            #[cfg(feature = "live2d")]
+            RenderSource::Live2d { session, .. } => {
+                let (w, h) = session.dimensions();
+                self.alpha_stats = alpha_stats_from_4bpp(
+                    &session.frame().premul_bgra,
+                    w,
+                    h,
+                    self.config.alpha_threshold,
+                );
+                self.hit_mask_rect_count = self.hit_mask.to_rects().len();
+                let l2d = session.metrics_report();
+                let model_str = l2d.model_path.clone();
+                ("live2d".to_string(), model_str, None, Some(l2d))
+            }
+        };
+
         let report = Gate1MetricsReport {
-            sprite_path: self.config.sprite_path.display().to_string(),
+            render_mode,
+            sprite_path: sprite_path_str,
+            live2d_fallback_reason: fallback_reason,
             alpha_threshold: self.config.alpha_threshold,
             alpha_stats: self.alpha_stats,
             hit_mask_rect_count: self.hit_mask_rect_count,
@@ -374,6 +721,7 @@ impl PetWindowApp {
             },
             native_window,
             live_hit_test,
+            live2d: live2d_report,
             budget_rss_under_40mb: memory.working_set_mb < 40.0,
             budget_idle_cpu_under_2pct: idle_cpu_percent < 2.0,
         };
@@ -398,7 +746,7 @@ impl ApplicationHandler for PetWindowApp {
 
         let mut attrs = WindowAttributes::default()
             .with_title("MeaPet")
-            .with_inner_size(PhysicalSize::new(self.frame.width, self.frame.height))
+            .with_inner_size(PhysicalSize::new(self.window_size.0, self.window_size.1))
             .with_position(PhysicalPosition::new(initial_pos.0, initial_pos.1))
             .with_decorations(false)
             .with_resizable(false)
@@ -442,7 +790,12 @@ impl ApplicationHandler for PetWindowApp {
             }
         };
 
-        if let Err(err) = backend.present(&self.frame, initial_pos) {
+        let present_res = match &self.source {
+            RenderSource::Static { frame, .. } => backend.present(frame, initial_pos),
+            #[cfg(feature = "live2d")]
+            RenderSource::Live2d { session, .. } => backend.present(session.frame(), initial_pos),
+        };
+        if let Err(err) = present_res {
             self.fatal_error = Some(err);
             event_loop.exit();
             return;
@@ -459,7 +812,11 @@ impl ApplicationHandler for PetWindowApp {
 
         // Release temporary uncompressed pixel buffers once presented for static sprites,
         // keeping resident memory footprint minimal while idle.
-        self.frame.release_buffers();
+        match &mut self.source {
+            RenderSource::Static { frame, .. } => frame.release_buffers(),
+            #[cfg(feature = "live2d")]
+            RenderSource::Live2d { .. } => {}
+        }
 
         let ready_at = Instant::now();
         self.startup_ms = ready_at
@@ -468,17 +825,35 @@ impl ApplicationHandler for PetWindowApp {
         self.window_ready_at = Some(ready_at);
 
         let info = backend.inspect_native_state();
+        let mode_label = match &self.source {
+            RenderSource::Static {
+                fallback_reason: Some(_),
+                ..
+            } => "sprite_fallback",
+            RenderSource::Static { .. } => "sprite",
+            #[cfg(feature = "live2d")]
+            RenderSource::Live2d { .. } => "live2d",
+        };
         eprintln!(
-            "[pet-window] ready backend={} size={}x{} pos=({}, {}) hwnd=0x{:X} ex_style={} startup={}ms (Esc=quit, Space=toggle standby click-through)",
+            "[pet-window] ready mode={mode_label} backend={} size={}x{} pos=({}, {}) hwnd=0x{:X} ex_style={} startup={}ms (Esc=quit, Space=toggle standby click-through)",
             info.backend,
-            self.frame.width,
-            self.frame.height,
+            self.window_size.0,
+            self.window_size.1,
             info.x,
             info.y,
             info.native_handle,
             info.ex_style_hex.as_deref().unwrap_or("n/a"),
             self.startup_ms
         );
+        #[cfg(feature = "live2d")]
+        if let RenderSource::Live2d { session, .. } = &self.source {
+            let (cw, ch) = session.canvas_pixels();
+            eprintln!(
+                "[pet-window] live2d canvas={cw:.0}x{ch:.0} frames_rendered={} fps_target={}",
+                session.frames_rendered(),
+                self.config.fps.clamp(1, 120)
+            );
+        }
 
         self.window = Some(window);
         self.backend = Some(backend);
@@ -489,10 +864,9 @@ impl ApplicationHandler for PetWindowApp {
             let metrics_at = ready_at + Duration::from_millis(total_ms);
             self.settle_deadline = Some(settle_at);
             self.metrics_deadline = Some(metrics_at);
-            event_loop.set_control_flow(ControlFlow::WaitUntil(settle_at));
-        } else {
-            event_loop.set_control_flow(ControlFlow::Wait);
         }
+
+        self.update_wait_schedule(event_loop);
     }
 
     fn window_event(
@@ -615,7 +989,7 @@ impl ApplicationHandler for PetWindowApp {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
-        self.check_metrics_schedule(event_loop);
+        self.update_wait_schedule(event_loop);
     }
 }
 

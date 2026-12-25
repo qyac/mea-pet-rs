@@ -91,11 +91,26 @@ pub struct PremultipliedFrame {
 }
 
 impl PremultipliedFrame {
-    /// Loads a PNG or WebP sprite from disk with optional scaling or explicit target size.
+    /// Loads a PNG or WebP sprite from disk with optional scaling or explicit width/height.
     pub fn load_from_path(
         path: &Path,
         scale: f32,
         target_size: Option<(u32, u32)>,
+    ) -> Result<Self, SurfaceError> {
+        let (w, h) = match target_size {
+            Some((w, h)) => (Some(w), Some(h)),
+            None => (None, None),
+        };
+        Self::load_from_path_with_dims(path, scale, w, h)
+    }
+
+    /// Loads a PNG or WebP sprite from disk, preserving aspect ratio when only one of
+    /// `explicit_width` or `explicit_height` is provided.
+    pub fn load_from_path_with_dims(
+        path: &Path,
+        scale: f32,
+        explicit_width: Option<u32>,
+        explicit_height: Option<u32>,
     ) -> Result<Self, SurfaceError> {
         if !scale.is_finite() || scale <= 0.0 {
             return Err(SurfaceError::InvalidScale(scale));
@@ -123,8 +138,8 @@ impl PremultipliedFrame {
             });
         }
 
-        let (dst_w, dst_h) = match target_size {
-            Some((w, h)) => {
+        let (dst_w, dst_h) = match (explicit_width, explicit_height) {
+            (Some(w), Some(h)) => {
                 if w == 0 || h == 0 {
                     return Err(SurfaceError::InvalidDimensions {
                         width: w,
@@ -133,11 +148,29 @@ impl PremultipliedFrame {
                 }
                 (w, h)
             }
-            None if (scale - 1.0).abs() > f32::EPSILON => (
+            (Some(w), None) => {
+                if w == 0 {
+                    return Err(SurfaceError::InvalidDimensions { width: 0, height: src_h });
+                }
+                let h = ((w as f32) * (src_h as f32 / src_w as f32))
+                    .round()
+                    .max(1.0) as u32;
+                (w, h)
+            }
+            (None, Some(h)) => {
+                if h == 0 {
+                    return Err(SurfaceError::InvalidDimensions { width: src_w, height: 0 });
+                }
+                let w = ((h as f32) * (src_w as f32 / src_h as f32))
+                    .round()
+                    .max(1.0) as u32;
+                (w, h)
+            }
+            (None, None) if (scale - 1.0).abs() > f32::EPSILON => (
                 ((src_w as f32) * scale).round().max(1.0) as u32,
                 ((src_h as f32) * scale).round().max(1.0) as u32,
             ),
-            None => (src_w, src_h),
+            (None, None) => (src_w, src_h),
         };
 
         if dst_w == src_w && dst_h == src_h {

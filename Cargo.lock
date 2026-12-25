@@ -599,6 +599,7 @@ dependencies = [
  "image",
  "libc",
  "meapet-layer-shell",
+ "meapet-live2d-sys",
  "raw-window-handle",
  "serde",
  "serde_json",
