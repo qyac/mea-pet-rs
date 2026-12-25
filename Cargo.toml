@@ -4,6 +4,7 @@ members = [
     "crates/meapet-layer-shell",
     "crates/meapet-live2d-sys",
     "crates/meapet-pet-window",
+    "crates/meapet-protocol",
 ]
 
 [workspace.package]
