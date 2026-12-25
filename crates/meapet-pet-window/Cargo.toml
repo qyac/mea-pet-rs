@@ -1,0 +1,29 @@
+[package]
+name = "meapet-pet-window"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Native transparent frameless desktop pet window with pixel-alpha click-through and gesture handling"
+
+[dependencies]
+image = { version = "0.25", default-features = false, features = ["png", "webp"] }
+meapet-layer-shell = { path = "../meapet-layer-shell" }
+raw-window-handle = "0.6"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+winit = "0.30"
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_System_ProcessStatus",
+    "Win32_System_Threading",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
