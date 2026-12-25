@@ -1,0 +1,28 @@
+[package]
+name = "meapet-live2d-sys"
+description = "Thin C++ FFI and safe Rust wrapper around Live2D Cubism Native SDK (gated behind optional `cubism` feature)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lib]
+name = "meapet_live2d_sys"
+
+[features]
+default = []
+# Compile Live2D Cubism Native Framework + thin C++ shim and statically link Live2DCubismCore.
+# Requires `MEAPET_CUBISM_SDK_DIR` or `<workspace>/third_party/CubismSdkForNative`.
+cubism = ["dep:cc"]
+
+[build-dependencies]
+cc = { version = "1.2", optional = true }
+
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_Graphics_OpenGL",
+    "Win32_System_LibraryLoader",
+    "Win32_UI_WindowsAndMessaging",
+] }
