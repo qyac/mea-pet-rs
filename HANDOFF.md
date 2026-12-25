@@ -1,90 +1,91 @@
-# MeaPet Rust 交接 · 2026-12-26 00:02（UTC+8）
+# MeaPet Rust 交接 · 2026-12-26 00:18（UTC+8）
 
 ## 1. 当前总目标与验收标准
 
-接续 Windows / Linux 桌宠 Rust 重写，先完成 Phase 0 五道门禁与可复跑的实测 ADR，再实现从面板输入、后端回复、气泡和语音到本地记忆的 Phase 1 闭环，要求透明像素穿透、实体可拖拽、右键双击可用、静态空闲单核 CPU < 2%、RSS < 40 MiB、IPC p95 < 10 ms、中文 IME 实打验证、Live2D 与语音有真实运行数据且缺失时诚实降级。
+接续 Windows / Linux 桌宠 Rust 重写：**Phase 0（Step 0 + Gates 1–5）已全部收口并提交至 `main`**，冻结于 [`docs/adr/0001-phase0-poc.md`](docs/adr/0001-phase0-poc.md)（基线代码 `0686d6b` + ADR `5f59a88`）。下一步正式进入 **Phase 1 MVP**，实现“面板输入 → 后端流式回复（直连 LLM / Agent Link v1 / Companion MCP）→ 分段气泡与语音同步 → 本地记忆与好感度”完整业务闭环。
 
-本轮起点为 main / 771e560（上一 Agent 的 Gate 4 提交）。工作区最初干净，本轮改动均在本地，尚未 commit / push。原始交接文件原样保存在 [docs/rewrite-plan.md](docs/rewrite-plan.md)，和 `git show 771e560:HANDOFF.md` 内容相同。先读该文件的已确认决策与下列相关文件。初始清单中的 Step 0 和 Gate 1–4 的实现已存在，不要从零重写。用户要求每会话约 78–80 轮或 180K–200K 上下文时写这五节并停下。
+已锁定的核心红线（原始完整架构方案原样归档于 [`docs/rewrite-plan.md`](docs/rewrite-plan.md)，勿重新推翻）：
+- 透明像素点击穿透、实体可拖拽、右键与双击可用；静态空闲单核 CPU < 2%、RSS < 40 MiB；双进程本地 IPC p95 < 10 ms。
+- 严格无 UI 依赖隔离：所有协议、配置、记忆、对话、直连/Agent/MCP、音频与 TTS crate 禁止引入窗口/图形/WebView 依赖，全部可无头 `cargo test`。
+- 实测诊断文化：保留 `--doctor --doctor-format json`，严格区分“缺依赖”与“加载失败”，绝不造假绿。
 
-## 2. 已完成改动清单
+---
 
-| 路径 | 关键改动 |
-| --- | --- |
-| `crates/meapet-audio/src/lib.rs` | `WavInfo`、`parse_wav_info` 和 `parse_wav_duration_ms` 按 fmt/data、声道、块对齐处理 PCM 与浮点 WAV，跳过 fact 等元数据，拒绝截断和空帧。 |
-| `crates/meapet-tts/src/sherpa.rs` | `SherpaApi::load_from_candidates` 用原生绝对路径解决正斜杠 DLL 加载失败，明确指定的路径优先且不偷偷换库。区分 LoadFailed / MissingLibrary，校验 2.0.x ABI 与 speaker ID。 |
-| `crates/meapet-tts/src/vits_subprocess.rs` | `VitsServeClient::probe` 会等待 ready，`probe_paths` 只报告 PathsChecked，Windows 隐藏子进程控制台。解析实测采样率与样本数，避免把子进程返回的原始错误内容写进报告。 |
-| `crates/meapet-tts/src/bin/gate4_tts_poc.rs` | 支持 `--doctor --doctor-format json`。两轮 VITS 分别统计，复查 PID，第二轮失败保留首轮结果。显式要求合成却失败时非零退出，诊断模式读 JSON 状态。 |
-| `crates/meapet-tts/tests/gate4.rs` | 新增四项进程级回归，覆盖指定模型缺失、坏库、未就绪退出、16 kHz 浮点 WAV 和第二轮失败。 |
-| `crates/meapet-layer-shell/src/lib.rs` | `InputRect`、`PointerEvent`、`LayerSurface::set_input_rects/listen`，保留旧 C ABI 的默认整窗行为。 |
-| `crates/meapet-layer-shell/src/state.rs` | 在 crate 内共享 `refresh_input_region`。 |
-| `crates/meapet-layer-shell/src/wayland.rs` | `LayerCtx` 缓存轮廓和发送端，`WaylandData` 绑定 wl_seat/wl_pointer，按 surface handle 和 epoch 转发移动、按键、离开、关闭。热插拔后立即 flush，静态窗口也能收到鼠标。 |
-| `crates/meapet-pet-window/src/lib.rs` | `run_pet_window` 在创建 winit 循环前探测 layer-shell，缺失时显式选 X11。新增 LayerPointer 事件、`layer_pointer`、共用 `handle_button`，让实际图层事件进入原有手势状态机，补局部视线跟随与退出清理。移除 SubmitChat 日志原文。 |
-| `crates/meapet-pet-window/src/platform/mod.rs` | `attach_backend` 按真实显示句柄选后端。 |
-| `crates/meapet-pet-window/src/platform/wayland.rs` | `wait_for_size` 首帧与尺寸变更等待 configure，`set_silhouette` 用像素遮罩构造输入区域，连接手势。 |
-| `crates/meapet-pet-window/src/platform/x11.rs` | 复用 BGRA 缓冲，只在遮罩变化时重设 XShape。 |
-| `crates/meapet-pet-window/src/renderer.rs` | 为 Linux 后端增加 `PetRenderer::listen`。 |
-| `crates/meapet-layer-shell/examples/headless_pointer.rs`、`scripts/wayland-smoke.sh` | 隔离的 headless Sway 测试，动态生成透明 PNG，grim 只检查测试会话像素，在该会话用虚拟鼠标验证穿透、拖拽与右键退出。 |
-| `docs/rewrite-plan.md`、`HANDOFF.md` | 原始方案归档，根文档换成本次进展。 |
+## 2. Phase 0 已交付清单（均已提交至 `main`）
 
-另有 Tauri 在 WSL 构建时自动生成的未跟踪 `apps/meapet-panel/src-tauri/gen/schemas/linux-schema.json`。原仓已跟踪其他平台 schema，先检查仓库策略，避免误提交生成物。Windows 诊断、Linux 构建和测试日志在已忽略的 `target/`。WSL 依赖在 Ubuntu 用户目录 `~/.cache/meapet-rs`，没有覆盖全局工具链。
+| 路径 | 提交 | 关键交付 |
+| --- | --- | --- |
+| `.gitignore`, `Cargo.toml`, `docs/` | `ad19ec1`, `0686d6b` | 严格排除 `target/`、模型权重、`.db*`、`config.json`、`audio_cache/`、`third_party/CubismSdkForNative/`、`node_modules/`、`apps/meapet-panel/src-tauri/gen/schemas/`；迁入 `agent-link-v1.md`、`backend-and-control.md`、`design-system/`。 |
+| `crates/meapet-layer-shell` | `ad19ec1`, `0686d6b` | 迁自旧仓 `native/layer_shell` 的 Wayland `zwlr_layer_shell_v1` 桥接：跨平台安全 Rust API（非 Linux 返回 `UnsupportedPlatform`）、可选 Linux `c-abi`、多矩形 `InputRect` 轮廓区域、`wl_seat`/`wl_pointer` 指针事件转发与 `headless_pointer` 示例。 |
+| `crates/meapet-live2d-sys` | `3fced9b` | 15 函数薄 C ABI 封装 Live2D Cubism Native 5-r.5（`feature = "cubism"` 可选；编译期嵌入 Standard GLSL 着色器；Windows/Linux 静态链接 `Live2DCubismCore`；无外部 GLEW 依赖；含真实 WGL `500×700` 离屏 FBO 测试）。 |
+| `crates/meapet-pet-window` | `ef11901`, `cd57c75`, `e30f250`, `4d6d491`, `0686d6b` | 双平台原生透明桌宠窗：默认零 SDK 的 PNG/WebP 预乘渲染 + 可选 `--features live2d`（精确 `5000×7000` 比例与无痛回退）；Win32 `WS_EX_LAYERED` + `WM_NCHITTEST` + 零 `WM_MOUSEMOVE` 右键/双击；Linux Wayland（`meapet-layer-shell`）与 X11（`XShape` + 缓冲复用）；内置 IPC Server 与双击单实例唤起面板。 |
+| `crates/meapet-protocol` | `260d0b5` | 严格无头 NDJSON（64 KiB 上限）双壳 IPC 协议与零 async 阻塞传输：Windows 全双工 Overlapped Named Pipe + Unix `0o600` Domain Socket，支持请求 ID 关联、`ShowPanel` 异步推送与断线重连。 |
+| `apps/meapet-panel` | `eeafddc`, `0686d6b` | Tauri v2 按需交互面板（纯静态 HTML/CSS/ESM，零 `node_modules`），落盘 Ink-Sakura Night 设计系统、中文 IME 组合态防误触（`compositionstart/end` + `isComposing`/`keyCode===229`/`Process` + 40 ms 保护）、nearest-rank 延迟统计与 `--smoke-test`。 |
+| `crates/meapet-audio` | `a1e6067`, `0686d6b` | 严格无头 `rodio`（WASAPI / ALSA）播放引擎：PCM/浮点 WAV 严谨解析、实时 0–100% 音量调节、`EchoGate`（150 ms 尾延时防回声自触发）、`stop()` 即时打断与 `bubble_duration_ms = max(min_bubble_ms, audio_duration_ms + 500)`。 |
+| `crates/meapet-tts` | `771e560`, `0686d6b` | 严格无头双引擎 TTS：`sherpa-onnx` v2.0.1 C API 动态加载 + 常驻 `vits_infer.py --serve` JSON 行子进程（复用热 PID、超时恢复、退出零孤儿进程）+ `gate4_tts_poc` 联合诊断与 `--doctor --doctor-format json`。 |
+| `scripts/wayland-smoke.sh` | `0686d6b` | 隔离无头 Sway 1.11 Wayland 验收脚本（LF 行尾），覆盖透明渲染、穿透点击、虚拟指针拖拽与不透明右键退出。 |
+| `docs/adr/0001-phase0-poc.md` | `5f59a88` | Phase 0 全门禁实测数据表、4 项冻结架构决策、5 项明确未验证边界与 Phase 1 路线图。 |
 
-## 3. 已运行验证与真实结果
+---
 
-- Windows x64 MSVC，Rust 1.97.1，`cargo test --workspace --locked` 通过 59 项，0 失败。含 25 次 Ping 和中文 UTF-8 命令的真实进程 IPC 测试，p95 断言通过。见 `target/handoff-test.log`。最后一次 Linux 专用 flush 与测试 helper 调整后又单独复编并验证了 Linux。Windows 默认不含 Cubism。初始 `cargo clippy --workspace --all-targets --locked -- -D warnings` 通过，尚未重跑改动后的全量 Clippy。初始 `cargo fmt --all -- --check` 已有 17 个文件差异，见 `target/baseline-fmt.log`。只格式化了新增的 Rust 测试和 example，`git diff --check` 已无空白错误。
-- Windows 设置 `$env:MEAPET_LIVE2D_MODEL='D:/githb/mea-pet-public/live2d/model/mea_live2d/mea.model3.json'` 后，`cargo test -p meapet-live2d-sys --release --features cubism --locked -- --nocapture` 真实离屏渲染通过。原始输出 `canvas=(5000x7000), fbo=500x700, opaque=48334, center_opaque=38037, pma_violations=0, frame_diff_pixels=46719`，见 `target/cubism-win.log`。没有据此宣称窗口 FPS 达标。
-- Windows `cargo build -p meapet-tts --release --locked` 后运行下面的联合测试。见 `target/real-tts.json`。Sherpa 2.0.1，174 个说话人，8 kHz，37759 样本，合成 157 ms，音长 4719 ms，气泡 5219 ms。VITS 同一 PID，启动 6837 ms，第一轮 1336 ms / 88576 样本，第二轮 321 ms / 88320 样本，均为 22050 Hz。WASAPI 实播源为 Sherpa，音量 0/25/60/100/10 均按预期，播放和尾延时门控开启，尾延时后释放，stop 0.026 ms，停止后无播放和门控。VITS 此次仅验证合成，单独播放须去掉两个 sherpa 参数再跑。
+## 3. 已验证实测数据（基线 `0686d6b` / `5f59a88`）
+
+详细数据与决策依据见 [`docs/adr/0001-phase0-poc.md`](docs/adr/0001-phase0-poc.md)，核心实测摘要如下：
+
+- **编译、静态检查与测试矩阵**：
+  - **Windows x64**（`rustc`/`cargo 1.97.1`，MSVC `14.44.35207`，WebView2 `159.0.4402.78`）：`cargo test --workspace --locked` **60/60 通过**；`cargo clippy --workspace --all-targets --locked -- -D warnings`（默认与 `--all-features`）**0 警告**；`meapet-live2d-sys --release --features cubism` 真实 WGL `500×700` FBO 通过（`canvas=5000×7000`，`pma_violations=0`，`frame_diff_pixels=46719`）。
+  - **WSL2 Ubuntu 26.04**（`Rust 1.97.1`）：`cargo test --workspace --locked` **103 passed, 0 failed, 1 ignored**（`pump::tests::live_init_configure_cleanup` 手动 L3）。
+- **Windows Release 制品体积**：
+  - `meapet-pet-window.exe` 默认（PNG/WebP + IPC，无 Cubism）：**`1.350 MiB`**（`1,415,168` B）
+  - `meapet-pet-window.exe` `--features live2d`（静态链接 Cubism Core）：**`1.779 MiB`**（`1,865,216` B）
+  - `meapet-panel.exe`（Tauri v2 静态前端，零 `node_modules`）：**`8.562 MiB`**（`8,977,920` B）
+  - `gate4_tts_poc.exe`（`meapet-tts` + `meapet-audio`）：**`1.025 MiB`**（`1,074,688` B）
+- **Windows Release 运行指标**：
+  - **Gate 1 静态立绘**（`mea01A_001.webp`，`240×477`）：启动 `86 ms`，Working Set **`14.62 MiB`**（< 40 MiB），Private `4.52 MiB`，空闲单核 CPU **`0.0%`**（< 2%），`WM_NCHITTEST -1/1` 与跨进程 `WindowFromPoint` 穿透、零黑边、无 `WM_MOUSEMOVE` 右键全部通过。
+  - **Gate 2 Live2D**（`mea.model3.json`，`360×504`，精确 `5000×7000` 5:7 比例）：60 FPS 实测 **`57.75 FPS`**（`2.94 ms/f`，WS `349.93 MiB`，CPU `20.002%`）；30 FPS 实测 **`29.02 FPS`**（`3.32 ms/f`，WS `339.83 MiB`，CPU `14.373%`）；`max_rgb_exceeding_alpha=0`，纯白/纯黑双背景零白黑边；坏模型配置回退静态立绘（WS `14.83 MiB`，CPU `0.0%`）。
+  - **Gate 3 双进程 IPC 与面板**：25× Named Pipe Ping（nearest-rank）**`p50=0.021 ms / p95=0.029 ms / max=0.198 ms`**（<< 10 ms）；双击唤起面板可见 `310 ms`，二次双击 `ShowPanel` 去重不重复拉起；面板打开时内存 `~135.6 MiB`（`30.97` 主进程 + `104.66` WebView2 子进程），关闭后释放回 `0 MiB`；中文 UTF-8 提交往返无损。
+  - **Gate 4 音频与 TTS**（WASAPI `扬声器 (Realtek(R) Audio)`）：`sherpa-onnx` v2.0.1（`8 kHz`，174 说话人）合成 `4615 ms` 耗时 **`152 ms`**（`RTF=0.033`）；`vits_infer.py --serve`（`vits_ft` Python 3.8.20，`22050 Hz`）热复用第二轮 **`330–367 ms`**（`RTF=0.081–0.084`）；两路音频均实播验证 `0/25/60/100/10%` 实时音量、150 ms 回声门控与 **`0.024 ms`** `stop()` 中断，退出零孤儿进程。
+- **WSL2 Ubuntu 26.04（Debug 构建）**：
+  - 无头 Sway 1.11 Wayland 验收：`PASS: static alpha, transparent click, drag and opaque right-click`（`drag_end origin=(180, 170)`，启动 `374 ms`）。
+  - Unix Socket IPC：`meapet-protocol` 100× `p50=0.092 / p95=0.165 / max=0.392 ms`；`ipc_e2e` 25× `p50=0.116 / p95=0.191 / max=5.849 ms`。
+  - WSLg X11 静态立绘（`240×477`）：`startup=371 ms`，WS `18.52 MiB`，`idle_cpu=0.4%`；Mesa 软件 EGL Live2D（`360×504`，30 FPS）：实绘 `106` 帧（`28.05 FPS`，`22.56 ms/f`，`pma_violations=0`，软件 EGL + debug 导致 WS `489.07 MiB`、CPU `103.2%`）。
+- **明确未验证边界（勿夸大）**：实体 Linux 桌面环境（GNOME/KDE/Sway/Hyprland/Niri 硬件 GPU）与 Linux release 基准及 Linux `cargo-clippy`；微软拼音 / `fcitx5` / `ibus` 物理键盘候选框实打；Wayland 聊天气泡离屏叠加实现；多座席/多显示器混合 DPI 缩放与异步关闭竞态；Live2D 活跃态 `~340–350 MiB` 内存相对静态立绘的开销权衡。
+
+---
+
+## 4. 下一步：Phase 1 MVP 启动清单
+
+按 [`docs/rewrite-plan.md`](docs/rewrite-plan.md) §2–§5 与 [`docs/adr/0001-phase0-poc.md`](docs/adr/0001-phase0-poc.md) §6 推进，先做严格无 UI 的业务基座，再接入后端与双壳产品集成：
+
+1. **阶段 1A — 无头核心数据结构、配置与记忆基座（优先启动）**：
+   - **`crates/meapet-protocol`**：补齐统一分段回复契约 `ReplySegment`（必填 5 字段：`display_text`、`voice_text`、`voice_language`、`mood`、`tts_style`，显式空 `tts_style` 合法）与 BCP-47 语言别名归一化表（对照旧仓 `meapet/conversation/types.py`）。
+   - **`crates/meapet-config`**：实现干净的 `ConfigV2`（`schema_version = 2`）、`$ENV_VAR`/`${ENV_VAR}` 占位符解析（回写磁盘绝不展开明文密钥），以及旧版 `config.json` v1 → v2 无损迁移器（迁移前自动备份 `config.v1.bak.json`，对照旧仓 `config.example.json`）。
+   - **`crates/meapet-memory`**：直读兼容旧版 `mea_memory.db` Schema v6（升级前自动备份 `mea_memory.db.bak.<timestamp>`）、2048 维稀疏哈希（`h = (h * 31 + ch as u32) & 0xFFFF_FFFF; idx = h % 2048`）+ `jieba-rs`（词权重 `1.0` + 单字 `0.5` + L2 归一化）、好感度 7 档（`0/10/30/50/70/85/95`，日上限 `15`）、`file_attachments` 仅存 `[{file_name, sha256}]`、定期清理超过 30 天的 `summarized = 1` 历史行（对照旧仓 `meapet/memory/db.py`）。
+   - **`crates/meapet-conversation`**：分段协议流式解析、句级切片，以及用单一 `CancellationToken` / `GenerationToken` 贯穿对话、TTS 与气泡呈现队列的状态机（TTS 失败立即回退纯文本气泡，绝不阻塞）。
+2. **阶段 1B — 后端与控制通道（严格无头）**：
+   - **`crates/meapet-direct`**：OpenAI Chat/Responses、Anthropic Messages、Ollama SSE 流式客户端。
+   - **`crates/meapet-agent`**：Agent Link v1 WebSocket（严格对照 [`docs/agent-link-v1.md`](docs/agent-link-v1.md)）。
+   - **`crates/meapet-mcp`**：Companion MCP Streamable HTTP（4 工具、默认仅监听 `127.0.0.1`、单 IP 白名单、Bearer/mTLS，对照 [`docs/backend-and-control.md`](docs/backend-and-control.md)）。
+   - **`crates/meapet-tts`**：补齐 MiMo 云端 TTS，并与 `sherpa-onnx`、`vits_infer.py --serve` 统一在策略路由下。
+3. **阶段 1C — 运行时与双壳产品闭环**：
+   - **`crates/meapet-core`**：`AppRuntime`、事件总线与聚合 `--doctor --doctor-format json`。
+   - **`apps/meapet-desktop`** + **`apps/meapet-panel`**：接入托盘、透明气泡（Windows/X11 原生浮窗，Wayland 走 `meapet-layer-shell` 离屏叠加）、配置向导、真实对话时间线、记忆 CRUD 与开发者诊断面板。
+
+**Phase 0 快速回归命令（Windows PowerShell）**：
 
 ```powershell
-$old = 'D:/githb/mea-pet-public'
-$voice = @('--vits-python', "$env:USERPROFILE/.conda/envs/vits_ft/python.exe", '--vits-script', "$old/meapet/tools/vits_infer.py", '--vits-model', "$old/vits_models/G_latest.pth", '--vits-config', "$old/vits_models/finetune_speaker.json")
-./target/release/gate4_tts_poc.exe --sherpa-lib "$old/.venv/Lib/site-packages/sherpa_onnx/lib/sherpa-onnx-c-api.dll" --sherpa-model "$old/models/voice_onnx" @voice --smoke-test
-```
-
-- WSL2 Ubuntu 26.04 中 `cargo build --locked -p meapet-pet-window --features live2d` 通过，SDK 头文件有编译警告。Linux `cargo test --locked -p meapet-panel` 通过 4 项。初次有 `rust-lld: error: unable to find library -lgdk-3`，已修复本地依赖链接。默认 WSLg 缺少 layer-shell，之前报 `X11ShapeBackend requires Xlib display handle, got Wayland`。修复后直接运行成功，`target/new-x11.json` 记录 debug 200×397 立绘，启动 370 ms，RSS 21.03 MiB，734 ms 窗内单核 0.0%，短样本不代替 release 基准。
-- 隔离 Sway 1.11 首次失败 `AssertionError: static frame missing`，随后排查虚拟鼠标拖拽，修复后带 WAYLAND_DEBUG 和不带调试各通过一次，原样输出 `PASS: static alpha, transparent click, drag and opaque right-click`，`drag_end origin=(180, 170)`，右键退出码 0。见 `target/sway-last.log`。这是无头合成器测试，未覆盖实体 Linux、各桌面环境和真实输入法。
-- 尚未验收的内容包括 Windows 和 Linux 最终 release 尺寸/帧率/CPU/RSS/精确 IPC 分位数、Linux Live2D 运行、双击唤起与微软拼音、fcitx5、ibus 的组合输入、Wayland 气泡定位。Gate 5 的 `docs/adr/0001-phase0-poc.md` 还没写。现有面板提交仅回执和触发动作，Phase 1 业务闭环未开始。
-
-## 4. 未完成事项与下一步第一条指令
-
-1. **先从工作区根目录执行下列 PowerShell 命令，采集 Windows release 实测。** 先读上面列出的关键代码和 `docs/adr/README.md`，保留现有改动。去掉临时环境变量再跑精灵测试，以免它意外切成 Live2D。记录未开启 live2d 时的二进制大小，再构建可选版本。
-
-```powershell
-git status --short
-$old = 'D:/githb/mea-pet-public'
-$sprite = "$old/sprites/mea01A_001.webp"
-$model = "$old/live2d/model/mea_live2d/mea.model3.json"
-Remove-Item Env:MEAPET_LIVE2D_MODEL -ErrorAction SilentlyContinue
-cargo build --release --locked -p meapet-pet-window -p meapet-panel
-Get-Item ./target/release/meapet-*.exe | Select-Object Name,Length
-./target/release/meapet-pet-window.exe --sprite $sprite --width 240 --smoke-test > target/win-sprite.json
-cargo test --release --locked -p meapet-pet-window --test ipc_e2e -- --nocapture
-cargo build --release --locked -p meapet-pet-window --features live2d
-./target/release/meapet-pet-window.exe --live2d $model --width 360 --fps 60 --motion Idle:0 --smoke-test > target/win-live2d.json
-```
-
-2. **Linux 复测与门禁收尾。** 在 `wsl -d Ubuntu` 里的 Bash 执行下方命令。若从 PowerShell 非交互传脚本，建议 UTF-8 内容先 base64 再通过 `wsl -d Ubuntu -- bash -c "echo $code | base64 -d | bash -s"` 传入，避免嵌套 shell 提前展开变量。检查 Linux Unix Socket IPC 退出、Linux EGL 运行、测试稳定性，视结果修复。复查新增代码格式和 Clippy，修复 `apps/meapet-panel/src-tauri/src/lib.rs` 与 `crates/meapet-pet-window/tests/ipc_e2e.rs` 中分位数索引口径后再记录最终结果。按真实能力填入 ADR 0001，记录双进程、PNG/WebP 默认、可选 Live2D、Wayland 气泡方案及未验证项。
-
-```bash
-cd /mnt/d/mea-pet-rs
-export MP="$HOME/.cache/meapet-rs"
-export CARGO_HOME="$MP/cargo" RUSTUP_HOME="$MP/rustup" CARGO_TARGET_DIR="$MP/target" CARGO_PROFILE_DEV_DEBUG=0 CARGO_BUILD_JOBS=5
-export PATH="$MP/cargo/bin:$MP/deps/usr/bin:$MP/gtk/usr/bin:$PATH"
-export LIBRARY_PATH="$MP/deps/usr/lib/x86_64-linux-gnu:$MP/deps/usr/lib:$MP/gtk/usr/lib/x86_64-linux-gnu"
-export LD_LIBRARY_PATH="$LIBRARY_PATH:/usr/lib/wsl/lib"
-export C_INCLUDE_PATH="$MP/deps/usr/include:$MP/deps/usr/include/x86_64-linux-gnu:$MP/gtk/usr/include"
-export CPLUS_INCLUDE_PATH="$C_INCLUDE_PATH"
-export PKG_CONFIG_PATH="$MP/deps/usr/lib/x86_64-linux-gnu/pkgconfig:$MP/deps/usr/share/pkgconfig:$MP/gtk/usr/lib/x86_64-linux-gnu/pkgconfig:$MP/gtk/usr/share/pkgconfig"
-cargo build --locked -p meapet-pet-window --features live2d
-cargo build --locked -p meapet-layer-shell --example headless_pointer
-bash scripts/wayland-smoke.sh "$CARGO_TARGET_DIR/debug/meapet-pet-window" "$CARGO_TARGET_DIR/debug/examples/headless_pointer"
 cargo test --workspace --locked
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
 ```
 
-3. **进入 Phase 1。** 依照 `docs/rewrite-plan.md` 第 2–5 节，先搭无 UI 的 ReplySegment 五字段、配置 v1→v2 与 SQLite v6、会话取消与呈现队列，再串接直连后端、Agent Link、MCP、TTS、桌宠与面板。对照 `docs/agent-link-v1.md`、`docs/backend-and-control.md`、`docs/design-system/` 及旧项目源码。不要将测试回显当成模型回答。先用本地模拟服务或明确授权的本地后端，避免向外部服务发送用户数据。
+---
 
-## 5. 关键约束与已排雷结论
+## 5. 关键约束与开发纪律
 
-- 旧仓 `D:/githb/mea-pet-public` 仅作参照和本机素材来源，不改旧库、真实配置和真实记忆。先复制测试库，升级前备份，迁移保留环境变量占位符，日志不能出现密钥、认证头、推理、聊天原文、内部工具结果或截图。不得提交模型、缓存、数据库、私有配置、专有 SDK 及本地实测原始报告。旧仓 .venv 带 Sherpa、缺 torch，VITS 用上面列的 vits_ft Python。不要重写 PyTorch/G2P。
-- 保持双壳分离、核心无窗口依赖、统一取消令牌。Cubism SDK 已在 `third_party/CubismSdkForNative`，启用特性需该外部目录。当前 Gate 4 报告若两个后端都给，会优先实播 Sherpa。对明确请求却失败的合成，务必检查非零退出及状态字段。
-- WSLg 没有 zwlr_layer_shell_v1，选后端必须先于 winit 建窗。静态首帧必须等 configure。无头 Sway 的初始 seat capabilities 为 0，测试需持有虚拟指针。只用 `swaymsg seat seat0 cursor set` 会在抓取时漏 motion。用上面的隔离测试脚本，不要将虚拟输入送到用户桌面。脚本应保持 LF 行尾。已知未测边界包括多座席、多显示器缩放、异步关闭及截获的右键菜单。
-- 当前没有远端，没有自动提交。原 agent 最近的 Gate 4 实现和本轮未提交改动要区分，不能用 reset/checkout 擦掉工作区。遵守用户本轮给出的 Pirten 交接规则，下次交接也保留原始方案。
+- **绝不修改旧仓库**：`d:\githb\mea-pet-public` 仅作只读参照与本机外部测试素材源；测试 SQLite 迁移/查询务必先复制副本，绝不触碰真实记忆库与私有 `config.json`。
+- **严禁提交重资产与敏感数据**：不得将模型权重（`.onnx`/`.pth`/`.ckpt`/`.moc3`）、立绘、音频缓存、`*.db*`、`config.json`、`third_party/CubismSdkForNative/`、`node_modules/` 或本地日志提交进 Git。
+- **日志与隐私红线**：普通日志严禁写入 API Key、认证头、推理内容、聊天原文、内部工具参数/结果或截图内容。
+- **保持核心无 UI 依赖与单一取消令牌**：严禁把 `winit`/`tauri`/OpenGL/WebView 渗入核心业务 crate；所有异步回复、TTS 与气泡必须受同一 `GenerationToken`/`CancellationToken` 约束，禁止迟到结果串台。
+- **不要重写 PyTorch / 多语言 G2P**：VITS / GPT-SoVITS 继续通过外置常驻 `vits_infer.py --serve` 子进程（本机验证环境 `C:\Users\JOYCEPC\.conda\envs\vits_ft\python.exe`）调用；保持 `scripts/wayland-smoke.sh` 为 LF 行尾。
+- **本地提交纪律**：当前无远端仓库，除非用户明确要求，切勿 `git push`；继续保持无造假绿与如实披露未验证边界的工程标准。
