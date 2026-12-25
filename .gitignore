@@ -1,0 +1,72 @@
+# Rust / Cargo build outputs
+/target/
+target/
+**/*.rs.bk
+*.pdb
+
+# Model weights & heavy binary assets (never commit to git)
+*.onnx
+*.onnx.data
+*.pth
+*.pt
+*.ckpt
+*.safetensors
+*.bin
+*.moc3
+*.cmo3
+*.gguf
+*.npz
+*.npy
+*.wav
+*.mp3
+*.ogg
+*.flac
+*.zip
+*.rar
+*.7z
+*.tar.gz
+
+# External runtime media & models
+sprites/
+live2d/model/
+models/
+vits_models/
+audio_cache/
+
+# Third-party proprietary SDKs (kept out of repo)
+third_party/CubismSdkForNative/
+
+# Local SQLite databases & backups
+*.db
+*.db-*
+*.db.bak.*
+*.sqlite
+*.sqlite3
+*.sqlite-*
+
+# Local user configs, secrets & logs
+config.json
+config.v1.bak.json
+logs/
+*.log
+.env
+.env.*
+!.env.example
+
+# Node / Web / Tauri frontend build artifacts
+node_modules/
+dist/
+.vite/
+.turbo/
+*.tsbuildinfo
+
+# OS & IDE junk
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+.claude/

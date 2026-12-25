@@ -1,0 +1,24 @@
+[package]
+name = "meapet-layer-shell"
+description = "Wayland zwlr_layer_shell_v1 transparent overlay and click-through bridge for MeaPet (with safe non-Linux stubs)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lib]
+name = "meapet_layer_shell"
+
+[features]
+default = []
+# Enable the 12 legacy `extern "C"` symbols on Linux (`layer_shell_init`, etc.)
+# migrated from `native/layer_shell`.
+c-abi = []
+
+# Linux Wayland dependency closure: strictly wayland-client, wayland-protocols-wlr, and libc.
+# No Qt, no glib, no async runtime, no extra protocol crates.
+# Non-Linux targets (Windows/macOS) compile cleanly with zero Wayland dependencies.
+[target.'cfg(target_os = "linux")'.dependencies]
+wayland-client = "0.31"
+wayland-protocols-wlr = { version = "0.3", features = ["client"] }
+libc = "0.2"
