@@ -5,6 +5,7 @@
 **Phase 0（Step 0 + Gates 1–5）与 Phase 1 MVP（阶段 1A/1B/1C + 双壳集成）均已完成并在 Windows x64 实测通过。**
 
 - **Phase 0 基线**冻结于 [`docs/adr/0001-phase0-poc.md`](docs/adr/0001-phase0-poc.md)（`0686d6b` / `5f59a88`）。
+- **Phase 1 MVP 里程碑记录**归档于 [`docs/adr/0002-phase1-mvp.md`](docs/adr/0002-phase1-mvp.md)（基线 `8127c52`）。
 - **Phase 1 MVP**实现了完整业务闭环：“`meapet-panel` 面板输入 / 配置 / 记忆管理 → `meapet-protocol` 本地 IPC → `meapet-core::AppRuntime` → 直连 LLM（OpenAI Chat/Responses、Anthropic Messages、Ollama）/ Agent Link v1 WebSocket / Companion MCP Streamable HTTP → `meapet-conversation` 分段流式解析与单一 `CancellationToken` 呈现状态机 → `meapet-tts`（`sherpa-onnx` / `vits_infer.py --serve` / MiMo）+ `meapet-audio` → `meapet-desktop` 原生透明桌宠、Win32 托盘与 Ink-Sakura Night 透明气泡 + `meapet-memory` Schema v6 记忆与好感度”。
 
 ---
