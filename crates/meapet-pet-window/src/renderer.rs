@@ -7,6 +7,7 @@ use serde::Serialize;
 
 use crate::hit_mask::AlphaHitMask;
 use crate::image_surface::PremultipliedFrame;
+use crate::interaction::ClientPoint;
 
 /// Identifies which native transparent presentation backend is active.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -84,6 +85,18 @@ pub trait PetRenderer {
         frame: &PremultipliedFrame,
         position: (i32, i32),
     ) -> Result<(), WindowError>;
+
+    /// Repaints the last presented frame if the platform requires expose-driven redraws (e.g. X11).
+    fn redraw(&mut self) -> Result<(), WindowError> {
+        Ok(())
+    }
+
+    /// Returns the most recent pointer client coordinates observed directly by the native
+    /// window message hook (e.g. Win32 `WM_*BUTTONDOWN`/`WM_*BUTTONUP` `lParam`), ensuring
+    /// clicks without a preceding `CursorMoved` event are never misattributed to `(0, 0)`.
+    fn latest_pointer_client_pos(&self) -> Option<ClientPoint> {
+        None
+    }
 
     /// Moves the native window to global physical coordinates `(x, y)`.
     fn set_position(&mut self, x: i32, y: i32) -> Result<(), WindowError>;

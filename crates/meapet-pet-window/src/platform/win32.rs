@@ -15,7 +15,7 @@
 #![cfg(target_os = "windows")]
 
 use std::ptr;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Arc, RwLock};
 
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -31,14 +31,15 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     GetCursorPos, GetWindowRect, SendMessageW, SetWindowPos, ShowWindow, UpdateLayeredWindow,
     GWL_EXSTYLE, HTCLIENT, HTTRANSPARENT, HWND_TOPMOST, STYLESTRUCT, SWP_FRAMECHANGED,
     SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SW_SHOWNOACTIVATE, ULW_ALPHA, WM_ERASEBKGND,
-    WM_NCDESTROY, WM_NCHITTEST, WM_STYLECHANGING, WS_EX_APPWINDOW, WS_EX_LAYERED,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE, WM_NCDESTROY,
+    WM_NCHITTEST, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_STYLECHANGING, WS_EX_APPWINDOW, WS_EX_LAYERED,
     WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_EX_WINDOWEDGE,
 };
 use winit::window::Window;
 
 use crate::hit_mask::AlphaHitMask;
 use crate::image_surface::PremultipliedFrame;
-use crate::interaction::ScreenPoint;
+use crate::interaction::{ClientPoint, ScreenPoint};
 use crate::platform::BackendAttachOptions;
 use crate::renderer::{
     HitTestProbeReport, NativeWindowInfo, PetRenderer, RenderBackendKind, WindowError,
@@ -50,6 +51,9 @@ struct Win32SubclassState {
     mask: RwLock<AlphaHitMask>,
     standby_click_through: AtomicBool,
     skip_taskbar: bool,
+    has_mouse_client: AtomicBool,
+    mouse_client_x: AtomicI32,
+    mouse_client_y: AtomicI32,
 }
 
 #[inline]
@@ -109,6 +113,9 @@ impl Win32LayeredBackend {
             mask: RwLock::new(initial_mask),
             standby_click_through: AtomicBool::new(false),
             skip_taskbar: options.skip_taskbar,
+            has_mouse_client: AtomicBool::new(false),
+            mouse_client_x: AtomicI32::new(0),
+            mouse_client_y: AtomicI32::new(0),
         });
         let raw_ref_data = Arc::into_raw(Arc::clone(&state));
         let ok = unsafe {
@@ -304,6 +311,17 @@ impl PetRenderer for Win32LayeredBackend {
         Ok(())
     }
 
+    fn latest_pointer_client_pos(&self) -> Option<ClientPoint> {
+        if self.state.has_mouse_client.load(Ordering::Acquire) {
+            Some(ClientPoint {
+                x: self.state.mouse_client_x.load(Ordering::Relaxed),
+                y: self.state.mouse_client_y.load(Ordering::Relaxed),
+            })
+        } else {
+            None
+        }
+    }
+
     fn set_position(&mut self, x: i32, y: i32) -> Result<(), WindowError> {
         let ok = unsafe {
             SetWindowPos(
@@ -415,6 +433,28 @@ unsafe extern "system" fn pet_subclass_proc(
 
     if msg == WM_ERASEBKGND {
         return 1;
+    }
+
+    // Track exact client pointer coordinates on every mouse message (including clicks
+    // delivered without a preceding WM_MOUSEMOVE) so opaque hit-testing never sees stale (0, 0).
+    if dw_ref_data != 0
+        && matches!(
+            msg,
+            WM_MOUSEMOVE
+                | WM_LBUTTONDOWN
+                | WM_LBUTTONUP
+                | WM_RBUTTONDOWN
+                | WM_RBUTTONUP
+                | WM_MBUTTONDOWN
+                | WM_MBUTTONUP
+        )
+    {
+        let state = &*(dw_ref_data as *const Win32SubclassState);
+        let cx = (lparam & 0xFFFF) as i16 as i32;
+        let cy = ((lparam >> 16) & 0xFFFF) as i16 as i32;
+        state.mouse_client_x.store(cx, Ordering::Relaxed);
+        state.mouse_client_y.store(cy, Ordering::Relaxed);
+        state.has_mouse_client.store(true, Ordering::Release);
     }
 
     // Prevent winit or Windows from stripping WS_EX_LAYERED / WS_EX_TOPMOST on style updates.

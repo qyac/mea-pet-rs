@@ -32,6 +32,8 @@ use crate::platform::{
     BackendAttachOptions,
 };
 use crate::renderer::{HitTestProbeReport, NativeWindowInfo, PetRenderer, WindowError};
+#[cfg(not(target_os = "windows"))]
+use crate::renderer::RenderBackendKind;
 
 /// Runtime configuration for launching the native desktop pet window.
 #[derive(Clone, Debug)]
@@ -130,6 +132,7 @@ pub fn run_pet_window(config: PetWindowConfig) -> Result<(), WindowError> {
         backend: None,
         window_origin: ScreenPoint { x: 100, y: 100 },
         last_client_cursor: ClientPoint { x: 0, y: 0 },
+        has_cursor_moved: false,
         standby_click_through: false,
         process_start: start_time,
         window_ready_at: None,
@@ -166,6 +169,7 @@ struct PetWindowApp {
     backend: Option<Box<dyn PetRenderer>>,
     window_origin: ScreenPoint,
     last_client_cursor: ClientPoint,
+    has_cursor_moved: bool,
     standby_click_through: bool,
     process_start: Instant,
     window_ready_at: Option<Instant>,
@@ -201,6 +205,19 @@ impl PetWindowApp {
             x: self.window_origin.x + self.last_client_cursor.x,
             y: self.window_origin.y + self.last_client_cursor.y,
         }
+    }
+
+    fn resolve_button_client_cursor(&mut self, screen: ScreenPoint) -> ClientPoint {
+        let resolved = resolve_client_point(
+            self.backend
+                .as_ref()
+                .and_then(|b| b.latest_pointer_client_pos()),
+            self.has_cursor_moved.then_some(self.last_client_cursor),
+            screen,
+            self.window_origin,
+        );
+        self.last_client_cursor = resolved;
+        resolved
     }
 
     fn handle_pet_events(&mut self, events: Vec<PetEvent>, event_loop: &ActiveEventLoop) {
@@ -433,8 +450,12 @@ impl ApplicationHandler for PetWindowApp {
 
         // On Windows, Win32LayeredBackend::present reveals the window via ShowWindow(SW_SHOWNOACTIVATE)
         // after UpdateLayeredWindow so winit's set_visible cannot overwrite WS_EX_LAYERED.
+        // On Wayland layer-shell, `meapet-layer-shell` owns the visible overlay surface directly,
+        // so keeping the auxiliary winit window hidden avoids spawning a duplicate blank xdg_toplevel.
         #[cfg(not(target_os = "windows"))]
-        window.set_visible(true);
+        if backend.backend_kind() != RenderBackendKind::LinuxWaylandLayer {
+            window.set_visible(true);
+        }
 
         // Release temporary uncompressed pixel buffers once presented for static sprites,
         // keeping resident memory footprint minimal while idle.
@@ -484,11 +505,19 @@ impl ApplicationHandler for PetWindowApp {
             WindowEvent::CloseRequested => {
                 event_loop.exit();
             }
+            WindowEvent::RedrawRequested => {
+                if let Some(backend) = self.backend.as_mut() {
+                    if let Err(err) = backend.redraw() {
+                        eprintln!("[pet-window] redraw error: {err}");
+                    }
+                }
+            }
             WindowEvent::CursorMoved { position, .. } => {
                 self.last_client_cursor = ClientPoint {
                     x: position.x.round() as i32,
                     y: position.y.round() as i32,
                 };
+                self.has_cursor_moved = true;
                 if self.interaction.is_left_active() {
                     let screen = self.current_screen_cursor();
                     let events = self.interaction.on_pointer_move(screen);
@@ -503,13 +532,13 @@ impl ApplicationHandler for PetWindowApp {
                     _ => return,
                 };
 
-                let client = self.last_client_cursor;
-                let screen = self.current_screen_cursor();
                 if let Some(win) = self.window.as_ref() {
                     if let Some(origin) = window_screen_origin(win) {
                         self.window_origin = origin;
                     }
                 }
+                let screen = self.current_screen_cursor();
+                let client = self.resolve_button_client_cursor(screen);
 
                 match state {
                     ElementState::Pressed => {
@@ -587,5 +616,54 @@ impl ApplicationHandler for PetWindowApp {
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         self.check_metrics_schedule(event_loop);
+    }
+}
+
+/// Resolves the best client-space cursor position for a button event, ensuring clicks
+/// arriving without a preceding `CursorMoved` event never fall back to a stale `(0, 0)`.
+pub(crate) fn resolve_client_point(
+    native_client: Option<ClientPoint>,
+    last_moved_client: Option<ClientPoint>,
+    screen: ScreenPoint,
+    window_origin: ScreenPoint,
+) -> ClientPoint {
+    if let Some(pt) = native_client {
+        return pt;
+    }
+    if let Some(pt) = last_moved_client {
+        return pt;
+    }
+    ClientPoint {
+        x: screen.x - window_origin.x,
+        y: screen.y - window_origin.y,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_client_point_prefers_native_then_moved_then_screen_delta() {
+        let origin = ScreenPoint { x: 1000, y: 200 };
+        let screen = ScreenPoint { x: 1150, y: 500 };
+
+        // 1. Native button lParam wins even if CursorMoved never fired
+        assert_eq!(
+            resolve_client_point(Some(ClientPoint { x: 158, y: 313 }), None, screen, origin),
+            ClientPoint { x: 158, y: 313 }
+        );
+
+        // 2. Falls back to last CursorMoved if native hook has no value
+        assert_eq!(
+            resolve_client_point(None, Some(ClientPoint { x: 42, y: 84 }), screen, origin),
+            ClientPoint { x: 42, y: 84 }
+        );
+
+        // 3. Falls back to screen - window_origin if neither native nor CursorMoved fired
+        assert_eq!(
+            resolve_client_point(None, None, screen, origin),
+            ClientPoint { x: 150, y: 300 }
+        );
     }
 }
