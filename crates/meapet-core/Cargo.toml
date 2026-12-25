@@ -1,0 +1,28 @@
+[package]
+name = "meapet-core"
+description = "Headless AppRuntime, event bus, unified capability handlers, and aggregated --doctor JSON diagnostics for MeaPet Phase 1 MVP."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+meapet-agent = { path = "../meapet-agent" }
+meapet-audio = { path = "../meapet-audio" }
+meapet-config = { path = "../meapet-config" }
+meapet-conversation = { path = "../meapet-conversation" }
+meapet-direct = { path = "../meapet-direct" }
+meapet-mcp = { path = "../meapet-mcp" }
+meapet-memory = { path = "../meapet-memory" }
+meapet-protocol = { path = "../meapet-protocol" }
+meapet-tts = { path = "../meapet-tts" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time"] }
+tokio-util = "0.7"
+
+[dev-dependencies]
+axum = "0.7"
+futures-util = "0.3"
+tokio = { version = "1", features = ["full"] }
+tokio-tungstenite = "0.24"

@@ -1,13 +1,20 @@
-//! Headless TTS backends for MeaPet:
+//! Headless TTS backends and policy router for MeaPet:
 //! - [`sherpa`]: Dynamic C-ABI bindings to `sherpa-onnx-c-api` (v2.0.x) for lightweight offline ONNX TTS.
 //! - [`vits_subprocess`]: External persistent `vits_infer.py --serve` subprocess over stdin/stdout NDJSON.
+//! - [`mimo`]: MiMo cloud TTS HTTP client with mood style prompts and optional voice clone.
+//! - [`router`]: Unified TTS policy router & honest `--doctor` aggregator.
 //!
 //! Strictly UI-free: zero `winit`, `tauri`, graphics, or WebView dependencies.
 
+pub mod mimo;
+pub mod router;
 pub mod sherpa;
 pub mod vits_subprocess;
 
 use serde::{Deserialize, Serialize};
+
+pub use mimo::{MimoStatus, MimoSynthResult, MimoTtsClient, MimoTtsConfig};
+pub use router::{non_empty_path, RoutedAudio, TtsDoctorReport, TtsEngineKind, TtsRouter, TtsRouterConfig};
 
 /// Synthesized mono/multi-channel floating-point audio output ready for `meapet-audio`.
 #[derive(Clone, Debug)]

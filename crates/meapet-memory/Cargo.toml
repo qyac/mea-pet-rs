@@ -1,0 +1,16 @@
+[package]
+name = "meapet-memory"
+description = "Headless SQLite Schema v6 compatible memory store, jieba-rs sparse hash retrieval, affection tiers, and isolated conversation timelines for MeaPet."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+jieba-rs = "0.7"
+meapet-protocol = { path = "../meapet-protocol" }
+rusqlite = { version = "0.32", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"

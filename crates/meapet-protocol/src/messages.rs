@@ -32,7 +32,7 @@ pub struct PetSnapshot {
     pub chat_count: u64,
 }
 
-/// Command payload sent from `meapet-panel` to `meapet-pet-window`.
+/// Command payload sent from `meapet-panel` to `meapet-pet-window` / `meapet-desktop`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "cmd", rename_all = "snake_case")]
 pub enum PanelCommand {
@@ -45,6 +45,7 @@ pub enum PanelCommand {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         motion_index: Option<i32>,
     },
+    CancelTurn,
     TriggerMotion {
         group: String,
         index: i32,
@@ -55,6 +56,48 @@ pub enum PanelCommand {
     SetStandbyClickThrough {
         enabled: bool,
     },
+    SetVolume {
+        tts_volume_percent: u8,
+    },
+    GetConfig,
+    SaveConfig {
+        config_json: String,
+    },
+    GetTimeline {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit: Option<usize>,
+    },
+    ListMemories {
+        page: usize,
+        page_size: usize,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        query: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        memory_type: Option<String>,
+    },
+    CreateMemory {
+        content: String,
+        importance: i64,
+        memory_type: String,
+        #[serde(default)]
+        tags: Vec<String>,
+    },
+    UpdateMemory {
+        id: i64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        content: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        importance: Option<i64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        memory_type: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tags: Option<Vec<String>>,
+    },
+    DeleteMemory {
+        id: i64,
+    },
+    ClearMemory,
+    RunDoctor,
     Shutdown,
 }
 
@@ -78,7 +121,7 @@ impl PanelToPet {
     }
 }
 
-/// Replies and asynchronous push notifications sent from `meapet-pet-window` to `meapet-panel`.
+/// Replies and asynchronous push notifications sent from `meapet-pet-window` / `meapet-desktop` to `meapet-panel`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
 pub enum PetToPanel {
@@ -97,20 +140,31 @@ pub enum PetToPanel {
         id: u64,
         state: PetSnapshot,
     },
+    JsonResponse {
+        id: u64,
+        ok: bool,
+        detail: String,
+        payload: serde_json::Value,
+    },
     ShowPanel {
         reason: String,
+    },
+    RuntimeEvent {
+        event_kind: String,
+        payload: serde_json::Value,
     },
 }
 
 impl PetToPanel {
     /// Returns the correlated request ID for request-reply messages, or `None` for
-    /// unsolicited push notifications (`ShowPanel`).
+    /// unsolicited push notifications (`ShowPanel`, `RuntimeEvent`).
     pub const fn request_id(&self) -> Option<u64> {
         match self {
             PetToPanel::Pong { id, .. }
             | PetToPanel::CommandAck { id, .. }
-            | PetToPanel::StateSnapshot { id, .. } => Some(*id),
-            PetToPanel::ShowPanel { .. } => None,
+            | PetToPanel::StateSnapshot { id, .. }
+            | PetToPanel::JsonResponse { id, .. } => Some(*id),
+            PetToPanel::ShowPanel { .. } | PetToPanel::RuntimeEvent { .. } => None,
         }
     }
 }

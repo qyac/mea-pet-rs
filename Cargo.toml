@@ -1,12 +1,20 @@
 [workspace]
 resolver = "2"
 members = [
+    "crates/meapet-agent",
     "crates/meapet-audio",
+    "crates/meapet-config",
+    "crates/meapet-conversation",
+    "crates/meapet-core",
+    "crates/meapet-direct",
     "crates/meapet-layer-shell",
     "crates/meapet-live2d-sys",
+    "crates/meapet-mcp",
+    "crates/meapet-memory",
     "crates/meapet-pet-window",
     "crates/meapet-protocol",
     "crates/meapet-tts",
+    "apps/meapet-desktop",
     "apps/meapet-panel/src-tauri",
 ]
 

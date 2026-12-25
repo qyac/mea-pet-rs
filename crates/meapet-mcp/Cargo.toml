@@ -1,0 +1,28 @@
+[package]
+name = "meapet-mcp"
+description = "Headless Companion MCP Streamable HTTP server with strict single-IP allowlist, Host/Origin checks, constant-time Bearer auth, rate limiting, and TLS/mTLS."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+axum = "0.7"
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["tokio", "http1", "server"] }
+meapet-protocol = { path = "../meapet-protocol" }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+rustls-pemfile = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+subtle = "2"
+tokio = { version = "1", features = ["macros", "rt", "net", "sync", "time"] }
+tokio-rustls = "0.26"
+tokio-util = "0.7"
+tower = { version = "0.5", features = ["util"] }
+url = "2"
+
+[dev-dependencies]
+rcgen = "0.13"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
+tokio = { version = "1", features = ["full"] }

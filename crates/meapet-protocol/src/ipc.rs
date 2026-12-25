@@ -176,6 +176,7 @@ impl BoundedLineReader {
 }
 
 type ShowPanelCallback = Arc<dyn Fn(String) + Send + Sync>;
+type RuntimeEventCallback = Arc<dyn Fn(String, serde_json::Value) + Send + Sync>;
 
 struct ClientWriterSlot {
     id: u64,
@@ -297,9 +298,27 @@ impl IpcServer {
     ///
     /// Returns the number of clients that successfully received the notification.
     pub fn broadcast_show_panel(&self, reason: impl Into<String>) -> usize {
-        let frame = match encode_frame(&PetToPanel::ShowPanel {
+        self.broadcast_push(&PetToPanel::ShowPanel {
             reason: reason.into(),
-        }) {
+        })
+    }
+
+    /// Sends an unsolicited [`PetToPanel::RuntimeEvent`] notification to every connected client.
+    ///
+    /// Returns the number of clients that successfully received the notification.
+    pub fn broadcast_runtime_event(
+        &self,
+        event_kind: impl Into<String>,
+        payload: serde_json::Value,
+    ) -> usize {
+        self.broadcast_push(&PetToPanel::RuntimeEvent {
+            event_kind: event_kind.into(),
+            payload,
+        })
+    }
+
+    fn broadcast_push(&self, msg: &PetToPanel) -> usize {
+        let frame = match encode_frame(msg) {
             Ok(bytes) => bytes,
             Err(_) => return 0,
         };
@@ -413,6 +432,7 @@ pub struct IpcClient {
     pending: Arc<Mutex<HashMap<u64, mpsc::Sender<PetToPanel>>>>,
     show_panel_cb: Arc<Mutex<Option<ShowPanelCallback>>>,
     show_panel_rx: Mutex<Option<mpsc::Receiver<String>>>,
+    runtime_event_cb: Arc<Mutex<Option<RuntimeEventCallback>>>,
     reader_join: Option<JoinHandle<()>>,
 }
 
@@ -434,16 +454,26 @@ impl IpcClient {
             Arc::new(Mutex::new(HashMap::new()));
         let show_panel_cb: Arc<Mutex<Option<ShowPanelCallback>>> = Arc::new(Mutex::new(None));
         let (show_tx, show_rx) = mpsc::channel::<String>();
+        let runtime_event_cb: Arc<Mutex<Option<RuntimeEventCallback>>> = Arc::new(Mutex::new(None));
 
         let r_stop = Arc::clone(&stop);
         let r_connected = Arc::clone(&connected);
         let r_pending = Arc::clone(&pending);
         let r_cb = Arc::clone(&show_panel_cb);
+        let r_ev_cb = Arc::clone(&runtime_event_cb);
 
         let reader_join = thread::Builder::new()
             .name("meapet-ipc-client-rx".to_string())
             .spawn(move || {
-                run_client_reader_loop(reader, r_stop, r_connected, r_pending, r_cb, show_tx);
+                run_client_reader_loop(
+                    reader,
+                    r_stop,
+                    r_connected,
+                    r_pending,
+                    r_cb,
+                    show_tx,
+                    r_ev_cb,
+                );
             })?;
 
         Ok(Self {
@@ -456,6 +486,7 @@ impl IpcClient {
             pending,
             show_panel_cb,
             show_panel_rx: Mutex::new(Some(show_rx)),
+            runtime_event_cb,
             reader_join: Some(reader_join),
         })
     }
@@ -481,6 +512,18 @@ impl IpcClient {
         F: Fn(String) + Send + Sync + 'static,
     {
         let mut guard = self.show_panel_cb.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = Some(Arc::new(handler));
+    }
+
+    /// Registers a callback invoked immediately on the reader thread when `RuntimeEvent` arrives.
+    pub fn set_runtime_event_handler<F>(&self, handler: F)
+    where
+        F: Fn(String, serde_json::Value) + Send + Sync + 'static,
+    {
+        let mut guard = self
+            .runtime_event_cb
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         *guard = Some(Arc::new(handler));
     }
 
@@ -599,6 +642,7 @@ fn run_client_reader_loop(
     pending: Arc<Mutex<HashMap<u64, mpsc::Sender<PetToPanel>>>>,
     show_panel_cb: Arc<Mutex<Option<ShowPanelCallback>>>,
     show_tx: mpsc::Sender<String>,
+    runtime_event_cb: Arc<Mutex<Option<RuntimeEventCallback>>>,
 ) {
     let mut line_reader = BoundedLineReader::new();
     while !stop.is_stopped() {
@@ -621,6 +665,18 @@ fn run_client_reader_loop(
                     cb(reason.clone());
                 }
                 let _ = show_tx.send(reason);
+            }
+            PetToPanel::RuntimeEvent {
+                event_kind,
+                payload,
+            } => {
+                let cb = runtime_event_cb
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
+                if let Some(cb) = cb {
+                    cb(event_kind, payload);
+                }
             }
             reply => {
                 if let Some(req_id) = reply.request_id() {
@@ -1370,6 +1426,12 @@ mod tests {
                 ok: true,
                 detail: "shutdown acknowledged".to_string(),
                 state: server_state.lock().unwrap().clone(),
+            },
+            _ => PetToPanel::JsonResponse {
+                id: req.id,
+                ok: true,
+                detail: "unhandled in loopback test".to_string(),
+                payload: serde_json::json!({}),
             },
         })
         .expect("bind IpcServer");

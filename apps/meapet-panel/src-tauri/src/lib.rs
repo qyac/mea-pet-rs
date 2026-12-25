@@ -458,6 +458,16 @@ impl PanelIpcState {
                 client.set_show_panel_handler(move |reason| {
                     bring_main_window_to_front(&app_for_cb, reason);
                 });
+                let app_for_ev = app.clone();
+                client.set_runtime_event_handler(move |event_kind, payload| {
+                    let _ = app_for_ev.emit(
+                        "meapet://runtime-event",
+                        serde_json::json!({
+                            "event_kind": event_kind,
+                            "payload": payload,
+                        }),
+                    );
+                });
                 let arc = Arc::new(client);
                 let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
                 guard.client = Some(Arc::clone(&arc));
@@ -642,6 +652,175 @@ fn set_standby(
     )
 }
 
+fn execute_json_command(
+    client: &IpcClient,
+    cmd: PanelCommand,
+) -> Result<serde_json::Value, String> {
+    match client
+        .send_command_and_wait_reply(cmd, Duration::from_secs(6))
+        .map_err(format_ipc_error)?
+    {
+        PetToPanel::JsonResponse {
+            ok,
+            detail,
+            payload,
+            ..
+        } => {
+            if ok {
+                Ok(serde_json::json!({"ok": true, "detail": detail, "payload": payload}))
+            } else {
+                Err(detail)
+            }
+        }
+        PetToPanel::CommandAck { ok, detail, state, .. } => {
+            if ok {
+                Ok(serde_json::json!({"ok": true, "detail": detail, "state": state}))
+            } else {
+                Err(detail)
+            }
+        }
+        other => Err(format!("收到非预期的 IPC 响应: {other:?}")),
+    }
+}
+
+#[tauri::command]
+fn cancel_turn(app: AppHandle, state: State<'_, PanelIpcState>) -> Result<AckResult, String> {
+    let client = state.connect_or_get(&app, None)?;
+    execute_ack_command(&client, PanelCommand::CancelTurn)
+}
+
+#[tauri::command]
+fn set_volume(
+    tts_volume_percent: u8,
+    app: AppHandle,
+    state: State<'_, PanelIpcState>,
+) -> Result<AckResult, String> {
+    let client = state.connect_or_get(&app, None)?;
+    execute_ack_command(&client, PanelCommand::SetVolume { tts_volume_percent })
+}
+
+#[tauri::command]
+fn get_config(
+    app: AppHandle,
+    state: State<'_, PanelIpcState>,
+) -> Result<serde_json::Value, String> {
+    let client = state.connect_or_get(&app, None)?;
+    execute_json_command(&client, PanelCommand::GetConfig)
+}
+
+#[tauri::command]
+fn save_config(
+    config_json: String,
+    app: AppHandle,
+    state: State<'_, PanelIpcState>,
+) -> Result<serde_json::Value, String> {
+    let client = state.connect_or_get(&app, None)?;
+    execute_json_command(&client, PanelCommand::SaveConfig { config_json })
+}
+
+#[tauri::command]
+fn get_timeline(
+    limit: Option<usize>,
+    app: AppHandle,
+    state: State<'_, PanelIpcState>,
+) -> Result<serde_json::Value, String> {
+    let client = state.connect_or_get(&app, None)?;
+    execute_json_command(&client, PanelCommand::GetTimeline { limit })
+}
+
+#[tauri::command]
+fn list_memories(
+    page: usize,
+    page_size: usize,
+    query: Option<String>,
+    memory_type: Option<String>,
+    app: AppHandle,
+    state: State<'_, PanelIpcState>,
+) -> Result<serde_json::Value, String> {
+    let client = state.connect_or_get(&app, None)?;
+    execute_json_command(
+        &client,
+        PanelCommand::ListMemories {
+            page,
+            page_size,
+            query,
+            memory_type,
+        },
+    )
+}
+
+#[tauri::command]
+fn create_memory(
+    content: String,
+    importance: i64,
+    memory_type: String,
+    tags: Vec<String>,
+    app: AppHandle,
+    state: State<'_, PanelIpcState>,
+) -> Result<serde_json::Value, String> {
+    let client = state.connect_or_get(&app, None)?;
+    execute_json_command(
+        &client,
+        PanelCommand::CreateMemory {
+            content,
+            importance,
+            memory_type,
+            tags,
+        },
+    )
+}
+
+#[tauri::command]
+fn update_memory(
+    id: i64,
+    content: Option<String>,
+    importance: Option<i64>,
+    memory_type: Option<String>,
+    tags: Option<Vec<String>>,
+    app: AppHandle,
+    state: State<'_, PanelIpcState>,
+) -> Result<serde_json::Value, String> {
+    let client = state.connect_or_get(&app, None)?;
+    execute_json_command(
+        &client,
+        PanelCommand::UpdateMemory {
+            id,
+            content,
+            importance,
+            memory_type,
+            tags,
+        },
+    )
+}
+
+#[tauri::command]
+fn delete_memory(
+    id: i64,
+    app: AppHandle,
+    state: State<'_, PanelIpcState>,
+) -> Result<serde_json::Value, String> {
+    let client = state.connect_or_get(&app, None)?;
+    execute_json_command(&client, PanelCommand::DeleteMemory { id })
+}
+
+#[tauri::command]
+fn clear_memory(
+    app: AppHandle,
+    state: State<'_, PanelIpcState>,
+) -> Result<serde_json::Value, String> {
+    let client = state.connect_or_get(&app, None)?;
+    execute_json_command(&client, PanelCommand::ClearMemory)
+}
+
+#[tauri::command]
+fn run_doctor(
+    app: AppHandle,
+    state: State<'_, PanelIpcState>,
+) -> Result<serde_json::Value, String> {
+    let client = state.connect_or_get(&app, None)?;
+    execute_json_command(&client, PanelCommand::RunDoctor)
+}
+
 #[tauri::command]
 fn get_pet_state(app: AppHandle, state: State<'_, PanelIpcState>) -> Result<StateResult, String> {
     let client = state.connect_or_get(&app, None)?;
@@ -669,9 +848,20 @@ pub fn run_gui(cfg: PanelCliConfig) -> Result<(), String> {
             ipc_ping,
             ipc_ping_benchmark,
             send_chat,
+            cancel_turn,
             trigger_motion,
             set_expression,
             set_standby,
+            set_volume,
+            get_config,
+            save_config,
+            get_timeline,
+            list_memories,
+            create_memory,
+            update_memory,
+            delete_memory,
+            clear_memory,
+            run_doctor,
             get_pet_state,
         ])
         .setup(move |app| {
@@ -887,6 +1077,12 @@ mod tests {
                 ok: true,
                 detail: "shutdown".to_string(),
                 state: server_state.lock().unwrap().clone(),
+            },
+            _ => PetToPanel::JsonResponse {
+                id: req.id,
+                ok: true,
+                detail: "ok".to_string(),
+                payload: serde_json::json!({}),
             },
         })
         .expect("bind local test ipc server");

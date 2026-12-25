@@ -14,7 +14,7 @@ pub mod renderer;
 
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
-use std::sync::mpsc;
+use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
 use meapet_protocol::{
@@ -185,6 +185,86 @@ enum RenderSource {
     },
 }
 
+enum PetControlAction {
+    SummonPanel { reason: String },
+    TriggerMotion { group: String, index: Option<i32> },
+    SetExpression { name: String },
+    ToggleStandbyClickThrough,
+    RecordChat { text: String },
+    Shutdown,
+}
+
+/// Thread-safe handle allowing `meapet-desktop` (tray / `AppRuntime` events) to control the pet window.
+#[derive(Clone)]
+pub struct PetControlHandle {
+    proxy: winit::event_loop::EventLoopProxy<PetUserEvent>,
+}
+
+impl PetControlHandle {
+    pub fn summon_panel(&self, reason: impl Into<String>) {
+        let _ = self
+            .proxy
+            .send_event(PetUserEvent::Control(PetControlAction::SummonPanel {
+                reason: reason.into(),
+            }));
+    }
+
+    pub fn trigger_motion(&self, group: impl Into<String>, index: Option<i32>) {
+        let _ = self
+            .proxy
+            .send_event(PetUserEvent::Control(PetControlAction::TriggerMotion {
+                group: group.into(),
+                index,
+            }));
+    }
+
+    pub fn set_expression(&self, name: impl Into<String>) {
+        let _ = self
+            .proxy
+            .send_event(PetUserEvent::Control(PetControlAction::SetExpression {
+                name: name.into(),
+            }));
+    }
+
+    pub fn toggle_standby_click_through(&self) {
+        let _ = self
+            .proxy
+            .send_event(PetUserEvent::Control(PetControlAction::ToggleStandbyClickThrough));
+    }
+
+    pub fn record_chat(&self, text: impl Into<String>) {
+        let _ = self
+            .proxy
+            .send_event(PetUserEvent::Control(PetControlAction::RecordChat {
+                text: text.into(),
+            }));
+    }
+
+    pub fn shutdown(&self) {
+        let _ = self
+            .proxy
+            .send_event(PetUserEvent::Control(PetControlAction::Shutdown));
+    }
+}
+
+pub type IpcReadyHook = Arc<dyn Fn(Arc<IpcServer>) + Send + Sync>;
+pub type ControlReadyHook = Arc<dyn Fn(PetControlHandle) + Send + Sync>;
+pub type IpcCommandHook =
+    Arc<dyn Fn(PanelToPet, &PetControlHandle) -> Option<PetToPanel> + Send + Sync>;
+pub type GeometryChangedHook = Arc<dyn Fn(i32, i32, u32, u32) + Send + Sync>;
+
+/// Optional host hooks enabling `meapet-desktop` to integrate `AppRuntime`, system tray, and floating bubbles
+/// directly with `meapet-pet-window`.
+pub struct PetWindowHooks {
+    pub on_ipc_ready: Option<IpcReadyHook>,
+    pub on_control_ready: Option<ControlReadyHook>,
+    /// Handles business `PanelCommand`s on the IPC worker thread so SQLite/network calls never block rendering.
+    /// Return `Some(reply)` if handled, or `None` to delegate to the pet window's built-in handler.
+    pub on_ipc_command: Option<IpcCommandHook>,
+    /// Notified whenever the pet window origin or size changes `(x, y, width, height)`.
+    pub on_geometry_changed: Option<GeometryChangedHook>,
+}
+
 enum PetUserEvent {
     #[cfg(target_os = "linux")]
     LayerPointer(meapet_layer_shell::PointerEvent),
@@ -192,11 +272,20 @@ enum PetUserEvent {
         request: PanelToPet,
         reply_tx: mpsc::SyncSender<PetToPanel>,
     },
+    Control(PetControlAction),
 }
 
 /// Runs the native transparent pet window event loop until closed (`Esc`, close request, or
 /// `--exit-after-metrics`).
 pub fn run_pet_window(config: PetWindowConfig) -> Result<(), WindowError> {
+    run_pet_window_with_hooks(config, None)
+}
+
+/// Runs the native transparent pet window event loop with optional desktop host hooks.
+pub fn run_pet_window_with_hooks(
+    config: PetWindowConfig,
+    hooks: Option<PetWindowHooks>,
+) -> Result<(), WindowError> {
     let start_time = Instant::now();
     let mut fallback_reason: Option<String> = None;
 
@@ -321,47 +410,66 @@ pub fn run_pet_window(config: PetWindowConfig) -> Result<(), WindowError> {
         .map_err(|e| WindowError::EventLoop(e.to_string()))?;
     event_loop.set_control_flow(ControlFlow::Wait);
 
-    let ipc_server = if config.ipc_enabled {
+    let control_handle = PetControlHandle {
+        proxy: event_loop.create_proxy(),
+    };
+    if let Some(cb) = hooks.as_ref().and_then(|h| h.on_control_ready.as_ref()) {
+        cb(control_handle.clone());
+    }
+
+    let ipc_server: Option<Arc<IpcServer>> = if config.ipc_enabled {
         let ep = config
             .ipc_endpoint
             .clone()
             .unwrap_or_else(|| default_endpoint_for_pid(std::process::id()));
         let proxy = event_loop.create_proxy();
-        let server = IpcServer::bind(&ep, move |request| {
-            // Answer Ping immediately on the IPC thread for sub-millisecond RTT even while
-            // rendering Live2D frames.
-            if matches!(request.command, PanelCommand::Ping) {
-                return make_pong(&request);
-            }
-            let req_id = request.id;
-            let (reply_tx, reply_rx) = mpsc::sync_channel(1);
-            if proxy
-                .send_event(PetUserEvent::IpcCommand { request, reply_tx })
-                .is_err()
-            {
-                return PetToPanel::CommandAck {
-                    id: req_id,
-                    ok: false,
-                    detail: "pet window event loop is closed".to_string(),
-                    state: PetSnapshot::default(),
-                };
-            }
-            match reply_rx.recv_timeout(Duration::from_secs(3)) {
-                Ok(reply) => reply,
-                Err(_) => PetToPanel::CommandAck {
-                    id: req_id,
-                    ok: false,
-                    detail: "timed out waiting for pet window UI thread".to_string(),
-                    state: PetSnapshot::default(),
-                },
-            }
-        })
-        .map_err(|e| WindowError::Platform(format!("failed to bind IPC server '{ep}': {e}")))?;
+        let hook_cmd = hooks.as_ref().and_then(|h| h.on_ipc_command.clone());
+        let hook_ctrl = control_handle.clone();
+        let server = Arc::new(
+            IpcServer::bind(&ep, move |request| {
+                // Answer Ping immediately on the IPC thread for sub-millisecond RTT even while
+                // rendering Live2D frames.
+                if matches!(request.command, PanelCommand::Ping) {
+                    return make_pong(&request);
+                }
+                if let Some(ref handler) = hook_cmd {
+                    if let Some(reply) = handler(request.clone(), &hook_ctrl) {
+                        return reply;
+                    }
+                }
+                let req_id = request.id;
+                let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+                if proxy
+                    .send_event(PetUserEvent::IpcCommand { request, reply_tx })
+                    .is_err()
+                {
+                    return PetToPanel::CommandAck {
+                        id: req_id,
+                        ok: false,
+                        detail: "pet window event loop is closed".to_string(),
+                        state: PetSnapshot::default(),
+                    };
+                }
+                match reply_rx.recv_timeout(Duration::from_secs(3)) {
+                    Ok(reply) => reply,
+                    Err(_) => PetToPanel::CommandAck {
+                        id: req_id,
+                        ok: false,
+                        detail: "timed out waiting for pet window UI thread".to_string(),
+                        state: PetSnapshot::default(),
+                    },
+                }
+            })
+            .map_err(|e| WindowError::Platform(format!("failed to bind IPC server '{ep}': {e}")))?,
+        );
         eprintln!(
             "[pet-window] ipc_ready endpoint={} address={}",
             server.endpoint(),
             server.address()
         );
+        if let Some(cb) = hooks.as_ref().and_then(|h| h.on_ipc_ready.as_ref()) {
+            cb(Arc::clone(&server));
+        }
         Some(server)
     } else {
         None
@@ -371,6 +479,7 @@ pub fn run_pet_window(config: PetWindowConfig) -> Result<(), WindowError> {
         drag_threshold_px: config.drag_threshold_px,
         ..InteractionConfig::default()
     });
+    let on_geometry_changed = hooks.as_ref().and_then(|h| h.on_geometry_changed.clone());
 
     let mut app = PetWindowApp {
         #[cfg(target_os = "linux")]
@@ -385,6 +494,7 @@ pub fn run_pet_window(config: PetWindowConfig) -> Result<(), WindowError> {
         window: None,
         backend: None,
         ipc_server,
+        on_geometry_changed,
         spawned_panel: None,
         last_motion: None,
         last_expression: None,
@@ -500,7 +610,8 @@ struct PetWindowApp {
     interaction: InteractionStateMachine,
     window: Option<Window>,
     backend: Option<Box<dyn PetRenderer>>,
-    ipc_server: Option<IpcServer>,
+    ipc_server: Option<Arc<IpcServer>>,
+    on_geometry_changed: Option<GeometryChangedHook>,
     spawned_panel: Option<(Instant, Child)>,
     last_motion: Option<String>,
     last_expression: Option<String>,
@@ -830,6 +941,13 @@ impl PetWindowApp {
                     state: self.build_snapshot(),
                 }
             }
+            _ => PetToPanel::JsonResponse {
+                id,
+                ok: false,
+                detail: "standalone meapet-pet-window does not host AppRuntime; run meapet-desktop"
+                    .to_string(),
+                payload: serde_json::json!({}),
+            },
         }
     }
 
@@ -981,11 +1099,27 @@ impl PetWindowApp {
                             new_window_origin.y,
                         ));
                     }
+                    if let Some(ref cb) = self.on_geometry_changed {
+                        cb(
+                            self.window_origin.x,
+                            self.window_origin.y,
+                            self.window_size.0,
+                            self.window_size.1,
+                        );
+                    }
                 }
                 PetEvent::DragEnd {
                     final_window_origin,
                 } => {
                     self.window_origin = final_window_origin;
+                    if let Some(ref cb) = self.on_geometry_changed {
+                        cb(
+                            self.window_origin.x,
+                            self.window_origin.y,
+                            self.window_size.0,
+                            self.window_size.1,
+                        );
+                    }
                     eprintln!(
                         "[pet-window] drag_end origin=({}, {})",
                         final_window_origin.x, final_window_origin.y
@@ -1207,6 +1341,30 @@ impl ApplicationHandler<PetUserEvent> for PetWindowApp {
                 let reply = self.handle_ipc_command(request, event_loop);
                 let _ = reply_tx.send(reply);
             }
+            PetUserEvent::Control(action) => match action {
+                PetControlAction::SummonPanel { reason } => {
+                    self.summon_or_focus_panel(&reason);
+                }
+                PetControlAction::TriggerMotion { group, index } => {
+                    let _ = self.apply_motion(&group, index);
+                }
+                PetControlAction::SetExpression { name } => {
+                    let _ = self.apply_expression(&name);
+                }
+                PetControlAction::ToggleStandbyClickThrough => {
+                    self.standby_click_through = !self.standby_click_through;
+                    if let Some(backend) = self.backend.as_mut() {
+                        let _ = backend.set_standby_click_through(self.standby_click_through);
+                    }
+                }
+                PetControlAction::RecordChat { text } => {
+                    self.last_chat_text = Some(text);
+                    self.chat_count += 1;
+                }
+                PetControlAction::Shutdown => {
+                    event_loop.exit();
+                }
+            },
         }
     }
 
