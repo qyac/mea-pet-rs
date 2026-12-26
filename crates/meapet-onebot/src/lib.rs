@@ -1,0 +1,1121 @@
+//! Headless OneBot v11 channel & bidirectional Hub (`docs/onebot-architecture.md`).
+//!
+//! Supports all 4 OneBot v11 transports (`forward_ws`, `reverse_ws`, `http_api`, `http_post`)
+//! plus the bidirectional `hub` (WS + HTTP API + HTTP POST event push + quick-operation `reply`),
+//! 17-action Hub allowlist, serialized `PendingTurn` queue, and honest `--doctor` diagnostics.
+//!
+//! Strictly UI-free: zero `winit`, `tauri`, OpenGL, or WebView dependencies.
+
+pub mod protocol;
+pub mod transport;
+pub mod validation;
+
+use std::collections::{BTreeMap, VecDeque};
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use axum::body::Body;
+use axum::extract::ws::{Message as AxumWsMsg, WebSocket, WebSocketUpgrade};
+use axum::extract::{OriginalUri, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use futures_util::{SinkExt, StreamExt};
+use meapet_config::OneBotConfig;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Map, Value};
+use tokio::net::TcpListener;
+use tokio::sync::{broadcast, mpsc};
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::Message as TungMsg;
+use tokio_util::sync::CancellationToken;
+
+pub use protocol::{
+    cq_escape_param, cq_escape_text, cq_unescape, is_api_response, normalize_message,
+    parse_cq_string, parse_incoming_message, segments_to_plain_text_and_mentions, summarize_event,
+    ApiRequest, ApiResponse, ConversationTarget, IncomingMessage, MessageSegment,
+};
+pub use transport::{verify_onebot_auth, HttpApiSender, SenderRegistry, UpstreamSender, MAX_BODY_BYTES};
+pub use validation::{
+    is_hub_action_allowed, is_loopback_bind, normalize_http_path, validate_onebot_config,
+    HUB_ALLOWED_ACTIONS, HUB_SEND_ACTIONS,
+};
+
+/// A queued inbound QQ message waiting for MeaPet's serial conversation loop.
+#[derive(Clone, Debug)]
+pub struct PendingTurn {
+    pub turn_id: String,
+    pub target: ConversationTarget,
+    pub prompt: String,
+    pub source: String,
+    pub deadline: Instant,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OneBotStats {
+    pub events_in: u64,
+    pub turns_enqueued: u64,
+    pub turns_dropped: u64,
+    pub replies_sent: u64,
+    pub replies_failed: u64,
+    pub hub_broadcasts: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum OneBotDoctorStatus {
+    Disabled,
+    InvalidConfig { issues: Vec<String> },
+    Running {
+        reply_mode: String,
+        upstream_senders: usize,
+        listening_endpoints: Vec<String>,
+        stats: OneBotStats,
+    },
+    Failed { reason: String },
+}
+
+struct TurnQueueState {
+    pending: VecDeque<PendingTurn>,
+    active: Option<PendingTurn>,
+}
+
+struct ServiceInner {
+    config: OneBotConfig,
+    senders: SenderRegistry,
+    hub_tx: broadcast::Sender<String>,
+    queue: Mutex<TurnQueueState>,
+    events_in: AtomicU64,
+    turns_enqueued: AtomicU64,
+    turns_dropped: AtomicU64,
+    replies_sent: AtomicU64,
+    replies_failed: AtomicU64,
+    hub_broadcasts: AtomicU64,
+    turn_seq: AtomicU64,
+    push_client: reqwest::Client,
+    shutdown: CancellationToken,
+}
+
+/// Running OneBot v11 service managing configured transports, Hub, and serial turn queue.
+pub struct OneBotService {
+    inner: Arc<ServiceInner>,
+    listening_addrs: Vec<String>,
+    tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
+}
+
+impl OneBotService {
+    /// Validates config and starts all enabled OneBot transports & Hub listeners.
+    pub async fn start(config: OneBotConfig) -> Result<Arc<Self>, String> {
+        let issues = validate_onebot_config(&config);
+        if !issues.is_empty() {
+            return Err(issues.join("; "));
+        }
+        let push_client = reqwest::Client::builder()
+            .timeout(Duration::from_secs_f64(
+                config.hub.push_timeout_s.clamp(1.0, 60.0),
+            ))
+            .build()
+            .map_err(|e| format!("failed to build OneBot push client: {e}"))?;
+
+        let (hub_tx, _) = broadcast::channel(128);
+        let shutdown = CancellationToken::new();
+
+        let inner = Arc::new(ServiceInner {
+            config: config.clone(),
+            senders: SenderRegistry::new(),
+            hub_tx,
+            queue: Mutex::new(TurnQueueState {
+                pending: VecDeque::new(),
+                active: None,
+            }),
+            events_in: AtomicU64::new(0),
+            turns_enqueued: AtomicU64::new(0),
+            turns_dropped: AtomicU64::new(0),
+            replies_sent: AtomicU64::new(0),
+            replies_failed: AtomicU64::new(0),
+            hub_broadcasts: AtomicU64::new(0),
+            turn_seq: AtomicU64::new(1),
+            push_client,
+            shutdown: shutdown.clone(),
+        });
+
+        let mut tasks = Vec::new();
+        let mut listening_addrs = Vec::new();
+
+        // 1. Outbound HTTP API sender
+        if config.http_api.enabled {
+            let sender = Arc::new(HttpApiSender::new(
+                config.http_api.api_base.clone(),
+                config.http_api.access_token.clone(),
+                config.http_api.timeout_s,
+            )?);
+            inner.senders.register(sender);
+        }
+
+        // 2. Outbound Forward WS client with backoff reconnect
+        if config.forward_ws.enabled {
+            let inner_fwd = Arc::clone(&inner);
+            tasks.push(tokio::spawn(async move {
+                run_forward_ws_loop(inner_fwd).await;
+            }));
+        }
+
+        // 3. Group inbound HTTP/WS endpoints by (host, port) into one Axum server per bind addr
+        let mut groups: BTreeMap<(String, u16), Vec<InboundEndpoint>> = BTreeMap::new();
+        if config.reverse_ws.enabled {
+            groups
+                .entry((config.reverse_ws.host.trim().to_string(), config.reverse_ws.port))
+                .or_default()
+                .push(InboundEndpoint::ReverseWs {
+                    path: normalize_http_path(&config.reverse_ws.path),
+                    token: config.reverse_ws.access_token.clone(),
+                });
+        }
+        if config.http_post.enabled {
+            groups
+                .entry((config.http_post.host.trim().to_string(), config.http_post.port))
+                .or_default()
+                .push(InboundEndpoint::HttpPost {
+                    path: normalize_http_path(&config.http_post.path),
+                    token: config.http_post.access_token.clone(),
+                });
+        }
+        if config.hub.enabled {
+            groups
+                .entry((config.hub.host.trim().to_string(), config.hub.port))
+                .or_default()
+                .push(InboundEndpoint::HubWs {
+                    path: normalize_http_path(&config.hub.ws_path),
+                    token: config.hub.access_token.clone(),
+                });
+            groups
+                .entry((config.hub.host.trim().to_string(), config.hub.port))
+                .or_default()
+                .push(InboundEndpoint::HubHttp {
+                    path: normalize_http_path(&config.hub.http_path),
+                    token: config.hub.access_token.clone(),
+                });
+        }
+
+        for ((host, port), endpoints) in groups {
+            let bind_str = format!("{host}:{port}");
+            let listener = TcpListener::bind(&bind_str)
+                .await
+                .map_err(|e| format!("OneBot 监听 {bind_str} 失败: {e}"))?;
+            let actual: SocketAddr = listener
+                .local_addr()
+                .map_err(|e| format!("OneBot 读取监听地址失败: {e}"))?;
+            listening_addrs.push(actual.to_string());
+
+            let mut router = Router::new();
+            for ep in endpoints {
+                match ep {
+                    InboundEndpoint::ReverseWs { path, token } => {
+                        let st = EndpointState {
+                            inner: Arc::clone(&inner),
+                            token,
+                        };
+                        router = router.route(&path, get(handle_reverse_ws).with_state(st));
+                    }
+                    InboundEndpoint::HttpPost { path, token } => {
+                        let st = EndpointState {
+                            inner: Arc::clone(&inner),
+                            token,
+                        };
+                        router = router.route(&path, post(handle_http_post).with_state(st));
+                    }
+                    InboundEndpoint::HubWs { path, token } => {
+                        let st = EndpointState {
+                            inner: Arc::clone(&inner),
+                            token,
+                        };
+                        router = router.route(&path, get(handle_hub_ws).with_state(st));
+                    }
+                    InboundEndpoint::HubHttp { path, token } => {
+                        let st = EndpointState {
+                            inner: Arc::clone(&inner),
+                            token,
+                        };
+                        router = router.route(&path, post(handle_hub_http).with_state(st));
+                    }
+                }
+            }
+
+            let sd = shutdown.clone();
+            tasks.push(tokio::spawn(async move {
+                let _ = axum::serve(listener, router)
+                    .with_graceful_shutdown(async move {
+                        sd.cancelled().await;
+                    })
+                    .await;
+            }));
+        }
+
+        Ok(Arc::new(Self {
+            inner,
+            listening_addrs,
+            tasks: Mutex::new(tasks),
+        }))
+    }
+
+    pub fn listening_addrs(&self) -> &[String] {
+        &self.listening_addrs
+    }
+
+    pub fn stats(&self) -> OneBotStats {
+        OneBotStats {
+            events_in: self.inner.events_in.load(Ordering::Relaxed),
+            turns_enqueued: self.inner.turns_enqueued.load(Ordering::Relaxed),
+            turns_dropped: self.inner.turns_dropped.load(Ordering::Relaxed),
+            replies_sent: self.inner.replies_sent.load(Ordering::Relaxed),
+            replies_failed: self.inner.replies_failed.load(Ordering::Relaxed),
+            hub_broadcasts: self.inner.hub_broadcasts.load(Ordering::Relaxed),
+        }
+    }
+
+    pub fn doctor_status(&self) -> OneBotDoctorStatus {
+        OneBotDoctorStatus::Running {
+            reply_mode: self.inner.config.reply_mode.clone(),
+            upstream_senders: self.inner.senders.count(),
+            listening_endpoints: self.listening_addrs.clone(),
+            stats: self.stats(),
+        }
+    }
+
+    /// Takes the next queued QQ turn if no OneBot turn is currently active (releases timed-out
+    /// active turns automatically so the queue can never deadlock).
+    pub fn take_ready_turn(&self) -> Option<PendingTurn> {
+        let mut q = self.inner.queue.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        if let Some(ref active) = q.active {
+            if now < active.deadline {
+                return None;
+            }
+            q.active = None;
+        }
+        while let Some(front) = q.pending.pop_front() {
+            if now < front.deadline {
+                q.active = Some(front.clone());
+                return Some(front);
+            }
+        }
+        None
+    }
+
+    /// Delivers the finalized plain-text reply back to QQ and frees the serial slot.
+    pub async fn complete_turn(&self, turn_id: &str, reply_text: &str) -> bool {
+        let active = {
+            let mut q = self.inner.queue.lock().unwrap_or_else(|e| e.into_inner());
+            if q.active.as_ref().map(|t| t.turn_id.as_str()) == Some(turn_id) {
+                q.active.take()
+            } else {
+                None
+            }
+        };
+        let Some(turn) = active else {
+            return false;
+        };
+        let clean = reply_text.trim();
+        if clean.is_empty() {
+            return true;
+        }
+        self.inner
+            .send_target_reply(&turn.target, clean, Some(&turn.source))
+            .await
+    }
+
+    /// Releases the serial slot on failure (optionally sending a neutral fallback reply to QQ).
+    pub async fn fail_turn(&self, turn_id: &str, fallback_reply: Option<&str>) {
+        let active = {
+            let mut q = self.inner.queue.lock().unwrap_or_else(|e| e.into_inner());
+            if q.active.as_ref().map(|t| t.turn_id.as_str()) == Some(turn_id) {
+                q.active.take()
+            } else {
+                None
+            }
+        };
+        if let (Some(turn), Some(text)) = (active, fallback_reply.filter(|s| !s.trim().is_empty())) {
+            let _ = self
+                .inner
+                .send_target_reply(&turn.target, text.trim(), Some(&turn.source))
+                .await;
+        }
+    }
+
+    /// Gracefully stops forward WS, closes upstream/hub sessions, and stops Axum listeners.
+    pub fn shutdown(&self) {
+        self.inner.shutdown.cancel();
+        let tasks = std::mem::take(&mut *self.tasks.lock().unwrap_or_else(|e| e.into_inner()));
+        for h in tasks {
+            h.abort();
+        }
+    }
+}
+
+impl Drop for OneBotService {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+enum InboundEndpoint {
+    ReverseWs { path: String, token: String },
+    HttpPost { path: String, token: String },
+    HubWs { path: String, token: String },
+    HubHttp { path: String, token: String },
+}
+
+#[derive(Clone)]
+struct EndpointState {
+    inner: Arc<ServiceInner>,
+    token: String,
+}
+
+impl ServiceInner {
+    /// Handles an inbound OneBot event: broadcasts to Hub BEFORE pet allowlist filtering!
+    async fn handle_inbound_event(self: &Arc<Self>, payload: Value, source: &str) {
+        self.events_in.fetch_add(1, Ordering::Relaxed);
+        let reply_mode = self.config.reply_mode.as_str();
+
+        // 1. Broadcast to Hub BEFORE _allowed() filtering (`docs/onebot-architecture.md` §6.1)
+        if matches!(reply_mode, "hub" | "both")
+            && self.config.hub.enabled
+            && self.config.hub.publish_events
+        {
+            if let Ok(raw) = serde_json::to_string(&payload) {
+                let _ = self.hub_tx.send(raw.clone());
+                self.hub_broadcasts.fetch_add(1, Ordering::Relaxed);
+
+                if !self.config.hub.push_urls.is_empty() {
+                    let me = Arc::clone(self);
+                    let src = source.to_string();
+                    let ev_clone = payload.clone();
+                    tokio::spawn(async move {
+                        me.push_event_http(&ev_clone, &raw, &src).await;
+                    });
+                }
+            }
+        }
+
+        // 2. Pet turn routing (only when reply_mode is "pet" or "both")
+        if !matches!(reply_mode, "pet" | "both") {
+            return;
+        }
+        let Some(msg) = parse_incoming_message(&payload, source) else {
+            return;
+        };
+        if !self.is_allowed_for_pet(&msg) {
+            return;
+        }
+
+        let prompt = match msg.target {
+            ConversationTarget::Group { .. } => {
+                format!("[QQ群·{}] {}", msg.sender_name, msg.text)
+            }
+            ConversationTarget::Private { .. } => {
+                format!("[QQ私聊·{}] {}", msg.sender_name, msg.text)
+            }
+        };
+        let timeout_s = self.config.queue.turn_timeout_s.clamp(5.0, 600.0);
+        let seq = self.turn_seq.fetch_add(1, Ordering::Relaxed);
+        let turn = PendingTurn {
+            turn_id: format!("ob-turn-{seq}"),
+            target: msg.target,
+            prompt,
+            source: msg.source,
+            deadline: Instant::now() + Duration::from_secs_f64(timeout_s),
+        };
+
+        let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+        let cap = self.config.queue.max_pending.max(1);
+        if q.pending.len() >= cap {
+            self.turns_dropped.fetch_add(1, Ordering::Relaxed);
+        } else {
+            q.pending.push_back(turn);
+            self.turns_enqueued.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    fn is_allowed_for_pet(&self, msg: &IncomingMessage) -> bool {
+        if msg.text.trim().is_empty() {
+            return false;
+        }
+        if msg.self_id != 0 && msg.user_id == msg.self_id {
+            return false;
+        }
+        let allow = &self.config.allow;
+        match msg.target {
+            ConversationTarget::Private { user_id } => {
+                if !allow.private {
+                    return false;
+                }
+                if !allow.users.is_empty() && !allow.users.contains(&user_id) {
+                    return false;
+                }
+                true
+            }
+            ConversationTarget::Group { group_id } => {
+                if !allow.groups {
+                    return false;
+                }
+                if !allow.group_ids.is_empty() && !allow.group_ids.contains(&group_id) {
+                    return false;
+                }
+                if !allow.users.is_empty() && !allow.users.contains(&msg.user_id) {
+                    return false;
+                }
+                if allow.require_at {
+                    let mut bot_ids = self.config.self_ids.clone();
+                    if msg.self_id != 0 && !bot_ids.contains(&msg.self_id) {
+                        bot_ids.push(msg.self_id);
+                    }
+                    let at_bot = msg.mentioned_ids.iter().any(|id| bot_ids.contains(id));
+                    if !at_bot {
+                        return false;
+                    }
+                }
+                true
+            }
+        }
+    }
+
+    async fn push_event_http(&self, payload: &Value, raw_json: &str, source: &str) {
+        let token = if !self.config.hub.push_token.trim().is_empty() {
+            self.config.hub.push_token.trim()
+        } else {
+            self.config.hub.access_token.trim()
+        };
+        for url in &self.config.hub.push_urls {
+            let trimmed = url.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let mut req = self
+                .push_client
+                .post(trimmed)
+                .header("content-type", "application/json")
+                .body(raw_json.to_string());
+            if !token.is_empty() {
+                req = req.header("Authorization", format!("Bearer {token}"));
+            }
+            if let Ok(mut resp) = req.send().await {
+                if resp.status().is_success() && self.config.hub.allow_send {
+                    const MAX_QUICK_OP_BYTES: usize = 256 * 1024;
+                    let mut buf = Vec::new();
+                    let mut overflowed = false;
+                    while let Ok(Some(chunk)) = resp.chunk().await {
+                        if buf.len().saturating_add(chunk.len()) > MAX_QUICK_OP_BYTES {
+                            overflowed = true;
+                            break;
+                        }
+                        buf.extend_from_slice(&chunk);
+                    }
+                    if !overflowed {
+                        if let Ok(quick) = serde_json::from_slice::<Value>(&buf) {
+                            if let Some(reply) = quick
+                                .get("reply")
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                            {
+                                if let Some(msg) = parse_incoming_message(payload, source) {
+                                    let _ = self
+                                        .send_target_reply(&msg.target, reply, Some(source))
+                                        .await;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    async fn send_target_reply(
+        &self,
+        target: &ConversationTarget,
+        text: &str,
+        preferred_source: Option<&str>,
+    ) -> bool {
+        let (action, mut params) = match *target {
+            ConversationTarget::Private { user_id } => {
+                let mut m = Map::new();
+                m.insert("user_id".to_string(), json!(user_id));
+                ("send_private_msg", m)
+            }
+            ConversationTarget::Group { group_id } => {
+                let mut m = Map::new();
+                m.insert("group_id".to_string(), json!(group_id));
+                ("send_group_msg", m)
+            }
+        };
+        params.insert("message".to_string(), json!(text));
+        let resp = self.senders.send(action, params, preferred_source).await;
+        if resp.retcode == 0 {
+            self.replies_sent.fetch_add(1, Ordering::Relaxed);
+            true
+        } else {
+            self.replies_failed.fetch_add(1, Ordering::Relaxed);
+            false
+        }
+    }
+
+    async fn handle_hub_call(
+        &self,
+        action: &str,
+        params: Map<String, Value>,
+        echo: Option<String>,
+    ) -> ApiResponse {
+        if !is_hub_action_allowed(action, self.config.hub.allow_send) {
+            return ApiResponse::failed(103, "action not allowed by MeaPet OneBot Hub", echo);
+        }
+        if self.senders.count() == 0 {
+            match action {
+                "get_status" => {
+                    return ApiResponse::ok(json!({ "online": false, "good": true }), echo);
+                }
+                "get_version_info" => {
+                    return ApiResponse::ok(
+                        json!({
+                            "app_name": "meapet-onebot-hub",
+                            "app_version": env!("CARGO_PKG_VERSION"),
+                            "protocol_version": "v11",
+                        }),
+                        echo,
+                    );
+                }
+                _ => {}
+            }
+        }
+        let mut resp = self.senders.send(action, params, None).await;
+        resp.echo = echo;
+        resp
+    }
+}
+
+async fn read_bounded_json_object(body: Body) -> Result<Value, (StatusCode, Json<ApiResponse>)> {
+    let bytes = axum::body::to_bytes(body, MAX_BODY_BYTES)
+        .await
+        .map_err(|_| {
+            (
+                StatusCode::PAYLOAD_TOO_LARGE,
+                Json(ApiResponse::failed(102, "request body exceeds 8 MiB limit", None)),
+            )
+        })?;
+    let val: Value = serde_json::from_slice(&bytes).map_err(|_| {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(ApiResponse::failed(100, "invalid JSON payload", None)),
+        )
+    })?;
+    if !val.is_object() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(ApiResponse::failed(100, "JSON root must be an object", None)),
+        ));
+    }
+    Ok(val)
+}
+
+async fn handle_http_post(
+    State(st): State<EndpointState>,
+    OriginalUri(uri): OriginalUri,
+    headers: HeaderMap,
+    body: Body,
+) -> Response {
+    if !verify_onebot_auth(&st.token, &headers, uri.query()) {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(ApiResponse::failed(104, "unauthorized", None)),
+        )
+            .into_response();
+    }
+    let val = match read_bounded_json_object(body).await {
+        Ok(v) => v,
+        Err(err) => return err.into_response(),
+    };
+    st.inner.handle_inbound_event(val, "http_post").await;
+    (StatusCode::OK, Json(json!({ "status": "ok" }))).into_response()
+}
+
+async fn handle_hub_http(
+    State(st): State<EndpointState>,
+    OriginalUri(uri): OriginalUri,
+    headers: HeaderMap,
+    body: Body,
+) -> Response {
+    if !verify_onebot_auth(&st.token, &headers, uri.query()) {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(ApiResponse::failed(104, "unauthorized", None)),
+        )
+            .into_response();
+    }
+    let val = match read_bounded_json_object(body).await {
+        Ok(v) => v,
+        Err(err) => return err.into_response(),
+    };
+    let Some(action) = val
+        .get("action")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(ApiResponse::failed(100, "missing action", None)),
+        )
+            .into_response();
+    };
+    let params = val
+        .get("params")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    let echo = val.get("echo").and_then(Value::as_str).map(String::from);
+    let resp = st.inner.handle_hub_call(action, params, echo).await;
+    (StatusCode::OK, Json(resp)).into_response()
+}
+
+async fn handle_reverse_ws(
+    State(st): State<EndpointState>,
+    OriginalUri(uri): OriginalUri,
+    headers: HeaderMap,
+    ws: WebSocketUpgrade,
+) -> Response {
+    // Authenticate BEFORE WebSocket upgrade!
+    if !verify_onebot_auth(&st.token, &headers, uri.query()) {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(ApiResponse::failed(104, "unauthorized", None)),
+        )
+            .into_response();
+    }
+    let inner = Arc::clone(&st.inner);
+    ws.on_upgrade(move |socket| serve_reverse_ws_session(socket, inner))
+}
+
+async fn serve_reverse_ws_session(socket: WebSocket, inner: Arc<ServiceInner>) {
+    static CONN_SEQ: AtomicU64 = AtomicU64::new(1);
+    let source_id = format!("reverse_ws:{}", CONN_SEQ.fetch_add(1, Ordering::Relaxed));
+    let (mut ws_tx, mut ws_rx) = socket.split();
+    let (out_tx, mut out_rx) = mpsc::channel::<String>(64);
+    let (sender, pending) =
+        transport::WsSessionSender::new(source_id.clone(), out_tx, Duration::from_secs(15));
+    inner.senders.register(sender);
+
+    let shutdown = inner.shutdown.clone();
+    loop {
+        tokio::select! {
+            _ = shutdown.cancelled() => {
+                let _ = ws_tx.send(AxumWsMsg::Close(None)).await;
+                break;
+            }
+            Some(outbound) = out_rx.recv() => {
+                if ws_tx.send(AxumWsMsg::Text(outbound)).await.is_err() {
+                    break;
+                }
+            }
+            incoming = ws_rx.next() => {
+                match incoming {
+                    Some(Ok(AxumWsMsg::Text(text))) => {
+                        if let Ok(val) = serde_json::from_str::<Value>(&text) {
+                            if is_api_response(&val) {
+                                transport::WsSessionSender::resolve_response(&pending, &val);
+                            } else if val.is_object() {
+                                inner.handle_inbound_event(val, &source_id).await;
+                            }
+                        }
+                    }
+                    Some(Ok(AxumWsMsg::Ping(p))) => {
+                        let _ = ws_tx.send(AxumWsMsg::Pong(p)).await;
+                    }
+                    Some(Ok(AxumWsMsg::Close(_))) | None | Some(Err(_)) => break,
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    inner.senders.unregister(&source_id);
+    transport::WsSessionSender::fail_all_pending(&pending);
+}
+
+async fn handle_hub_ws(
+    State(st): State<EndpointState>,
+    OriginalUri(uri): OriginalUri,
+    headers: HeaderMap,
+    ws: WebSocketUpgrade,
+) -> Response {
+    if !verify_onebot_auth(&st.token, &headers, uri.query()) {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(ApiResponse::failed(104, "unauthorized", None)),
+        )
+            .into_response();
+    }
+    let inner = Arc::clone(&st.inner);
+    ws.on_upgrade(move |socket| serve_hub_ws_session(socket, inner))
+}
+
+async fn serve_hub_ws_session(socket: WebSocket, inner: Arc<ServiceInner>) {
+    let (mut ws_tx, mut ws_rx) = socket.split();
+    let mut hub_rx = inner.hub_tx.subscribe();
+    let shutdown = inner.shutdown.clone();
+
+    loop {
+        tokio::select! {
+            _ = shutdown.cancelled() => {
+                let _ = ws_tx.send(AxumWsMsg::Close(None)).await;
+                break;
+            }
+            ev = hub_rx.recv() => {
+                if let Ok(raw) = ev {
+                    if ws_tx.send(AxumWsMsg::Text(raw)).await.is_err() {
+                        break;
+                    }
+                }
+            }
+            incoming = ws_rx.next() => {
+                match incoming {
+                    Some(Ok(AxumWsMsg::Text(text))) => {
+                        if let Ok(val) = serde_json::from_str::<Value>(&text) {
+                            let action = val.get("action").and_then(Value::as_str).unwrap_or("").trim();
+                            let params = val.get("params").and_then(Value::as_object).cloned().unwrap_or_default();
+                            let echo = val.get("echo").and_then(Value::as_str).map(String::from);
+                            let resp = if action.is_empty() {
+                                ApiResponse::failed(100, "missing action", echo)
+                            } else {
+                                inner.handle_hub_call(action, params, echo).await
+                            };
+                            if let Ok(raw_resp) = serde_json::to_string(&resp) {
+                                if ws_tx.send(AxumWsMsg::Text(raw_resp)).await.is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    Some(Ok(AxumWsMsg::Ping(p))) => {
+                        let _ = ws_tx.send(AxumWsMsg::Pong(p)).await;
+                    }
+                    Some(Ok(AxumWsMsg::Close(_))) | None | Some(Err(_)) => break,
+                    _ => {}
+                }
+            }
+        }
+    }
+}
+
+async fn run_forward_ws_loop(inner: Arc<ServiceInner>) {
+    let mut backoff_ms = inner.config.forward_ws.reconnect_initial_ms.clamp(200, 60_000);
+    let max_backoff_ms = inner.config.forward_ws.reconnect_max_ms.max(backoff_ms);
+    let source_id = "forward_ws".to_string();
+
+    loop {
+        if inner.shutdown.is_cancelled() {
+            break;
+        }
+        let Ok(mut req) = inner.config.forward_ws.url.trim().into_client_request() else {
+            break;
+        };
+        let token = inner.config.forward_ws.access_token.trim();
+        if !token.is_empty() {
+            if let Ok(hv) = format!("Bearer {token}").parse() {
+                req.headers_mut().insert("Authorization", hv);
+            }
+        }
+
+        if let Ok((ws, _)) = tokio_tungstenite::connect_async(req).await {
+            backoff_ms = inner.config.forward_ws.reconnect_initial_ms.clamp(200, 60_000);
+            let (mut ws_tx, mut ws_rx) = ws.split();
+            let (out_tx, mut out_rx) = mpsc::channel::<String>(64);
+            let (sender, pending) = transport::WsSessionSender::new(
+                source_id.clone(),
+                out_tx,
+                Duration::from_secs(15),
+            );
+            inner.senders.register(sender);
+
+            loop {
+                tokio::select! {
+                    _ = inner.shutdown.cancelled() => {
+                        let _ = ws_tx.send(TungMsg::Close(None)).await;
+                        break;
+                    }
+                    Some(outbound) = out_rx.recv() => {
+                        if ws_tx.send(TungMsg::Text(outbound)).await.is_err() {
+                            break;
+                        }
+                    }
+                    incoming = ws_rx.next() => {
+                        match incoming {
+                            Some(Ok(TungMsg::Text(text))) => {
+                                if let Ok(val) = serde_json::from_str::<Value>(&text) {
+                                    if is_api_response(&val) {
+                                        transport::WsSessionSender::resolve_response(&pending, &val);
+                                    } else if val.is_object() {
+                                        inner.handle_inbound_event(val, &source_id).await;
+                                    }
+                                }
+                            }
+                            Some(Ok(TungMsg::Close(_))) | None | Some(Err(_)) => break,
+                            _ => {}
+                        }
+                    }
+                }
+            }
+
+            inner.senders.unregister(&source_id);
+            transport::WsSessionSender::fail_all_pending(&pending);
+        }
+
+        if !inner.config.forward_ws.reconnect || inner.shutdown.is_cancelled() {
+            break;
+        }
+        tokio::select! {
+            _ = inner.shutdown.cancelled() => break,
+            _ = tokio::time::sleep(Duration::from_millis(backoff_ms)) => {
+                backoff_ms = (backoff_ms * 2).min(max_backoff_ms);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cq_unescape_order_and_privacy_summary_contracts() {
+        // &amp;#91; MUST decode to "&#91;", NOT "["!
+        assert_eq!(cq_unescape("&amp;#91;"), "&#91;");
+        assert_eq!(cq_unescape("a&#91;b&#93;c&#44;d&amp;e"), "a[b]c,d&e");
+
+        let segs = normalize_message(
+            Some(&json!("[CQ:at,qq=10001] 你好 [CQ:image,url=https://evil.invalid/ssrf.png]")),
+            None,
+        );
+        let (text, mentions, _) = segments_to_plain_text_and_mentions(&segs);
+        assert_eq!(mentions, vec![10001]);
+        assert_eq!(text, "你好 [图片]");
+        assert!(!text.contains("evil.invalid"));
+
+        // Array form must NOT unescape entities
+        let arr_segs = normalize_message(
+            Some(&json!([{"type": "text", "data": {"text": "keep &#91;literal&#93;"}}])),
+            None,
+        );
+        let (arr_text, _, _) = segments_to_plain_text_and_mentions(&arr_segs);
+        assert_eq!(arr_text, "keep &#91;literal&#93;");
+
+        // Privacy summary must NEVER leak message content
+        let ev = json!({
+            "post_type": "message",
+            "message_type": "private",
+            "user_id": 42,
+            "message_id": 7,
+            "raw_message": "绝密私人消息内容"
+        });
+        let summary = summarize_event(&ev);
+        assert_eq!(summary, "message private:42 len=8 id=7");
+        assert!(!summary.contains("绝密"));
+    }
+
+    #[test]
+    fn config_validation_catches_non_loopback_and_route_collisions() {
+        let mut cfg = OneBotConfig {
+            enabled: true,
+            ..OneBotConfig::default()
+        };
+        assert!(!validate_onebot_config(&cfg).is_empty());
+
+        cfg.reverse_ws.enabled = true;
+        cfg.reverse_ws.host = "0.0.0.0".to_string();
+        assert!(validate_onebot_config(&cfg)
+            .iter()
+            .any(|m| m.contains("allow_insecure_remote")));
+
+        cfg.reverse_ws.host = "127.0.0.1".to_string();
+        cfg.http_post.enabled = true;
+        cfg.http_post.path = cfg.reverse_ws.path.clone();
+        assert!(validate_onebot_config(&cfg)
+            .iter()
+            .any(|m| m.contains("路由冲突")));
+
+        cfg.http_post.enabled = false;
+        cfg.hub.enabled = true;
+        cfg.hub.push_urls = vec!["file:///etc/passwd".to_string()];
+        assert!(validate_onebot_config(&cfg)
+            .iter()
+            .any(|m| m.contains("push_urls")));
+    }
+
+    #[tokio::test]
+    async fn onebot_reverse_ws_hub_allowlist_and_pet_reply_loop_e2e() {
+        let mut cfg = OneBotConfig {
+            enabled: true,
+            reply_mode: "both".to_string(),
+            self_ids: vec![99999],
+            ..OneBotConfig::default()
+        };
+        cfg.reverse_ws.enabled = true;
+        cfg.reverse_ws.port = 0; // ephemeral
+        cfg.reverse_ws.access_token = "rev-secret".to_string();
+        cfg.hub.enabled = true;
+        cfg.hub.port = 0; // shares same (127.0.0.1, 0) group!
+        cfg.hub.access_token = "hub-secret".to_string();
+        cfg.http_post.enabled = true;
+        cfg.http_post.port = 0;
+        cfg.http_post.access_token = "post-secret".to_string();
+
+        let service = OneBotService::start(cfg).await.expect("start onebot");
+        let addr = service.listening_addrs()[0].clone();
+
+        // 1. Unauthorized HTTP POST rejected with 401
+        let http = reqwest::Client::new();
+        let unauth = http
+            .post(format!("http://{addr}/onebot/v11/http"))
+            .json(&json!({"post_type": "meta_event"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+        // Non-object JSON body rejected with 400
+        let non_obj = http
+            .post(format!("http://{addr}/onebot/v11/http"))
+            .header("Authorization", "Bearer post-secret")
+            .json(&json!([1, 2, 3]))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(non_obj.status(), StatusCode::BAD_REQUEST);
+
+        // 2. Connect Hub WS consumer & Reverse WS upstream
+        let mut hub_req = format!("ws://{addr}/onebot/v11/hub")
+            .into_client_request()
+            .unwrap();
+        hub_req
+            .headers_mut()
+            .insert("Authorization", "Bearer hub-secret".parse().unwrap());
+        let (hub_ws, _) = tokio_tungstenite::connect_async(hub_req).await.unwrap();
+        let (mut hub_tx, mut hub_rx) = hub_ws.split();
+
+        let mut rev_req = format!("ws://{addr}/onebot/v11/ws?access_token=rev-secret")
+            .into_client_request()
+            .unwrap();
+        let _ = &mut rev_req;
+        let (rev_ws, _) = tokio_tungstenite::connect_async(rev_req).await.unwrap();
+        let (mut rev_tx, mut rev_rx) = rev_ws.split();
+
+        // Wait briefly for reverse WS registration
+        tokio::time::sleep(Duration::from_millis(40)).await;
+
+        // 3. Upstream sends a group message WITHOUT @bot -> Hub MUST receive it, Pet MUST filter it out!
+        rev_tx
+            .send(TungMsg::Text(
+                json!({
+                    "post_type": "message",
+                    "message_type": "group",
+                    "self_id": 99999,
+                    "group_id": 555,
+                    "user_id": 123,
+                    "message_id": 1,
+                    "message": "普通群聊消息",
+                    "sender": { "nickname": "Alice" }
+                })
+                .to_string(),
+            ))
+            .await
+            .unwrap();
+
+        let hub_ev1 = tokio::time::timeout(Duration::from_secs(2), hub_rx.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(hub_ev1.into_text().unwrap().contains("普通群聊消息"));
+        assert!(service.take_ready_turn().is_none());
+
+        // 4. Upstream sends group message WITH @bot -> BOTH Hub and Pet turn queue receive it!
+        rev_tx
+            .send(TungMsg::Text(
+                json!({
+                    "post_type": "message",
+                    "message_type": "group",
+                    "self_id": 99999,
+                    "group_id": 555,
+                    "user_id": 123,
+                    "message_id": 2,
+                    "message": "[CQ:at,qq=99999] 梅尔你好",
+                    "sender": { "card": "主人" }
+                })
+                .to_string(),
+            ))
+            .await
+            .unwrap();
+
+        let _ = tokio::time::timeout(Duration::from_secs(2), hub_rx.next())
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let turn = service.take_ready_turn().expect("pet turn queued");
+        assert!(turn.prompt.contains("梅尔你好"));
+
+        // 5. Pet completes turn -> sends send_group_msg back over reverse WS!
+        let srv_for_reply = Arc::clone(&service);
+        let tid = turn.turn_id.clone();
+        let reply_task = tokio::spawn(async move {
+            srv_for_reply.complete_turn(&tid, "你好呀，主人！").await
+        });
+
+        let api_call_raw = tokio::time::timeout(Duration::from_secs(2), rev_rx.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .into_text()
+            .unwrap();
+        let api_call: Value = serde_json::from_str(&api_call_raw).unwrap();
+        assert_eq!(api_call["action"], "send_group_msg");
+        assert_eq!(api_call["params"]["group_id"], 555);
+        assert_eq!(api_call["params"]["message"], "你好呀，主人！");
+        let echo = api_call["echo"].as_str().unwrap().to_string();
+        rev_tx
+            .send(TungMsg::Text(
+                json!({"status": "ok", "retcode": 0, "data": {"message_id": 99}, "echo": echo})
+                    .to_string(),
+            ))
+            .await
+            .unwrap();
+        assert!(reply_task.await.unwrap());
+
+        // 6. Hub admin action (set_group_ban) MUST be rejected with retcode = 103!
+        hub_tx
+            .send(TungMsg::Text(
+                json!({
+                    "action": "set_group_ban",
+                    "params": {"group_id": 555, "user_id": 123, "duration": 60},
+                    "echo": "ban-1"
+                })
+                .to_string(),
+            ))
+            .await
+            .unwrap();
+        let ban_resp_raw = tokio::time::timeout(Duration::from_secs(2), hub_rx.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .into_text()
+            .unwrap();
+        let ban_resp: Value = serde_json::from_str(&ban_resp_raw).unwrap();
+        assert_eq!(ban_resp["retcode"], 103);
+        assert_eq!(ban_resp["echo"], "ban-1");
+
+        service.shutdown();
+    }
+}

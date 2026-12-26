@@ -179,11 +179,13 @@ pub struct SpeechBubbleHost {
     state: Arc<Mutex<BubbleState>>,
     #[cfg(target_os = "windows")]
     win32: Option<win32_bubble::Win32BubbleHandle>,
+    #[cfg(target_os = "linux")]
+    wayland: Option<Mutex<wayland_bubble::WaylandBubbleHandle>>,
 }
 
 impl SpeechBubbleHost {
     /// Creates a bubble controller (spawning the native transparent layered window on Windows
-    /// when `gui_enabled = true`).
+    /// or `meapet-layer-shell` Wayland overlay surface on Linux when `gui_enabled = true`).
     pub fn new(gui_enabled: bool) -> Self {
         let state = Arc::new(Mutex::new(BubbleState {
             visible: false,
@@ -199,13 +201,21 @@ impl SpeechBubbleHost {
         } else {
             None
         };
-        #[cfg(not(target_os = "windows"))]
+        #[cfg(target_os = "linux")]
+        let wayland = if gui_enabled {
+            wayland_bubble::WaylandBubbleHandle::init().ok().map(Mutex::new)
+        } else {
+            None
+        };
+        #[cfg(not(any(target_os = "windows", target_os = "linux")))]
         let _ = gui_enabled;
 
         Self {
             state,
             #[cfg(target_os = "windows")]
             win32,
+            #[cfg(target_os = "linux")]
+            wayland,
         }
     }
 
@@ -223,7 +233,13 @@ impl SpeechBubbleHost {
                 w.show(text, mood, anchor, None);
             }
         }
-        #[cfg(not(target_os = "windows"))]
+        #[cfg(target_os = "linux")]
+        if visible {
+            if let Some(ref wl) = self.wayland {
+                wl.lock().unwrap_or_else(|e| e.into_inner()).show(&text, &mood, anchor);
+            }
+        }
+        #[cfg(not(any(target_os = "windows", target_os = "linux")))]
         let _ = (visible, text, mood);
     }
 
@@ -246,7 +262,11 @@ impl SpeechBubbleHost {
         if let Some(ref w) = self.win32 {
             w.show(text, mood, anchor, duration_ms);
         }
-        #[cfg(not(target_os = "windows"))]
+        #[cfg(target_os = "linux")]
+        if let Some(ref wl) = self.wayland {
+            wl.lock().unwrap_or_else(|e| e.into_inner()).show(&text, &mood, anchor);
+        }
+        #[cfg(not(any(target_os = "windows", target_os = "linux")))]
         let _ = anchor;
     }
 
@@ -259,6 +279,10 @@ impl SpeechBubbleHost {
         #[cfg(target_os = "windows")]
         if let Some(ref w) = self.win32 {
             w.hide();
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(ref wl) = self.wayland {
+            wl.lock().unwrap_or_else(|e| e.into_inner()).hide();
         }
     }
 
@@ -512,6 +536,9 @@ mod win32_bubble {
         let mut bits: *mut std::ffi::c_void = ptr::null_mut();
         let hbm = CreateDIBSection(mem_dc, &bmi, DIB_RGB_COLORS, &mut bits, ptr::null_mut(), 0);
         if hbm.is_null() || bits.is_null() {
+            if !hbm.is_null() {
+                DeleteObject(hbm);
+            }
             DeleteDC(mem_dc);
             return;
         }
@@ -604,6 +631,53 @@ mod win32_bubble {
         SelectObject(mem_dc, old_bm);
         DeleteObject(hbm);
         DeleteDC(mem_dc);
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod wayland_bubble {
+    use meapet_layer_shell::{LayerShell, LayerSurfaceHandle};
+
+    use super::{compute_bubble_origin, measure_bubble_size, rasterize_bubble_chrome, PetAnchor};
+
+    pub struct WaylandBubbleHandle {
+        surface: Option<LayerSurfaceHandle>,
+    }
+
+    impl WaylandBubbleHandle {
+        pub fn init() -> Result<Self, String> {
+            if std::env::var_os("WAYLAND_DISPLAY").is_none() {
+                return Err("WAYLAND_DISPLAY not set".to_string());
+            }
+            LayerShell::init().map_err(|e| e.to_string())?;
+            Ok(Self { surface: None })
+        }
+
+        pub fn show(&mut self, text: &str, mood: &str, anchor: PetAnchor) {
+            let (w, h) = measure_bubble_size(text);
+            let (x, y) = compute_bubble_origin(anchor, w, h);
+            let rgba = rasterize_bubble_chrome(w, h, mood, false);
+            if let Some(old) = self.surface.take() {
+                let _ = LayerShell::destroy_surface(old);
+            }
+            if let Ok(handle) = LayerShell::create_surface(w, h, x, y) {
+                let _ = LayerShell::set_click_through(handle, true);
+                let _ = LayerShell::update_pixels(handle, &rgba, w, h);
+                self.surface = Some(handle);
+            }
+        }
+
+        pub fn hide(&mut self) {
+            if let Some(old) = self.surface.take() {
+                let _ = LayerShell::destroy_surface(old);
+            }
+        }
+    }
+
+    impl Drop for WaylandBubbleHandle {
+        fn drop(&mut self) {
+            self.hide();
+        }
     }
 }
 

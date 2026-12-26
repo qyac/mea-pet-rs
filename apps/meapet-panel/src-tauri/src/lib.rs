@@ -9,8 +9,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use meapet_protocol::{
-    endpoint_to_address, sanitize_endpoint, IpcClient, IpcError, PanelCommand, PetSnapshot,
-    PetToPanel,
+    endpoint_to_address, sanitize_endpoint, ChatAttachment, IpcClient, IpcError, PanelCommand,
+    PetSnapshot, PetToPanel,
 };
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager, State};
@@ -326,6 +326,7 @@ pub fn run_smoke_test(cfg: &PanelCliConfig) -> Result<SmokeTestReport, String> {
             text: cfg.smoke_chat.clone(),
             motion_group: motion_group.clone(),
             motion_index,
+            attachments: Vec::new(),
         },
     )?;
 
@@ -573,12 +574,14 @@ fn ipc_ping_benchmark(
 fn send_chat(
     text: String,
     motion: Option<String>,
+    attachments: Option<Vec<ChatAttachment>>,
     app: AppHandle,
     state: State<'_, PanelIpcState>,
 ) -> Result<AckResult, String> {
     let trimmed = text.trim();
-    if trimmed.is_empty() {
-        return Err("请输入对话内容后再发送".to_string());
+    let atts = attachments.unwrap_or_default();
+    if trimmed.is_empty() && atts.is_empty() {
+        return Err("请输入对话内容或附带文件后再发送".to_string());
     }
     let (motion_group, motion_index) = match motion.as_deref() {
         Some(spec) => match parse_motion_spec(spec)? {
@@ -595,8 +598,112 @@ fn send_chat(
             text: trimmed.to_string(),
             motion_group,
             motion_index,
+            attachments: atts,
         },
     )
+}
+
+#[tauri::command]
+fn trigger_pet_interaction(
+    zone: String,
+    app: AppHandle,
+    state: State<'_, PanelIpcState>,
+) -> Result<serde_json::Value, String> {
+    let client = state.connect_or_get(&app, None)?;
+    execute_json_command(&client, PanelCommand::TriggerPetInteraction { zone })
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+fn update_pet_display(
+    size_factor: Option<f32>,
+    live2d_scale: Option<f32>,
+    live2d_offset_x: Option<f32>,
+    live2d_offset_y: Option<f32>,
+    fps: Option<u32>,
+    reduced_motion: Option<bool>,
+    app: AppHandle,
+    state: State<'_, PanelIpcState>,
+) -> Result<AckResult, String> {
+    let client = state.connect_or_get(&app, None)?;
+    execute_ack_command(
+        &client,
+        PanelCommand::UpdatePetDisplay {
+            size_factor,
+            live2d_scale,
+            live2d_offset_x,
+            live2d_offset_y,
+            fps,
+            reduced_motion,
+        },
+    )
+}
+
+#[tauri::command]
+fn voice_toggle(
+    action: String,
+    app: AppHandle,
+    state: State<'_, PanelIpcState>,
+) -> Result<serde_json::Value, String> {
+    let client = state.connect_or_get(&app, None)?;
+    execute_json_command(&client, PanelCommand::VoiceToggle { action })
+}
+
+#[tauri::command]
+fn trigger_watch_now(
+    scope: Option<String>,
+    application: Option<String>,
+    app: AppHandle,
+    state: State<'_, PanelIpcState>,
+) -> Result<serde_json::Value, String> {
+    let client = state.connect_or_get(&app, None)?;
+    execute_json_command(&client, PanelCommand::TriggerWatchNow { scope, application })
+}
+
+#[tauri::command]
+fn test_connectivity(
+    target: String,
+    app: AppHandle,
+    state: State<'_, PanelIpcState>,
+) -> Result<serde_json::Value, String> {
+    let client = state.connect_or_get(&app, None)?;
+    execute_json_command(&client, PanelCommand::TestConnectivity { target })
+}
+
+#[tauri::command]
+fn check_updates(
+    app: AppHandle,
+    state: State<'_, PanelIpcState>,
+) -> Result<serde_json::Value, String> {
+    let client = state.connect_or_get(&app, None)?;
+    execute_json_command(&client, PanelCommand::CheckUpdates)
+}
+
+#[tauri::command]
+fn list_provider_presets(
+    app: AppHandle,
+    state: State<'_, PanelIpcState>,
+) -> Result<serde_json::Value, String> {
+    let client = state.connect_or_get(&app, None)?;
+    execute_json_command(&client, PanelCommand::ListProviderPresets)
+}
+
+#[tauri::command]
+fn list_voice_packs(
+    app: AppHandle,
+    state: State<'_, PanelIpcState>,
+) -> Result<serde_json::Value, String> {
+    let client = state.connect_or_get(&app, None)?;
+    execute_json_command(&client, PanelCommand::ListVoicePacks)
+}
+
+#[tauri::command]
+fn list_windows(
+    app: AppHandle,
+    state: State<'_, PanelIpcState>,
+) -> Result<serde_json::Value, String> {
+    let client = state.connect_or_get(&app, None)?;
+    execute_json_command(&client, PanelCommand::ListWindows)
 }
 
 #[tauri::command]
@@ -729,11 +836,15 @@ fn get_timeline(
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 fn list_memories(
     page: usize,
     page_size: usize,
     query: Option<String>,
     memory_type: Option<String>,
+    scope: Option<String>,
+    pinned_only: Option<bool>,
+    include_inactive: Option<bool>,
     app: AppHandle,
     state: State<'_, PanelIpcState>,
 ) -> Result<serde_json::Value, String> {
@@ -745,16 +856,25 @@ fn list_memories(
             page_size,
             query,
             memory_type,
+            scope,
+            pinned_only: pinned_only.unwrap_or(false),
+            include_inactive: include_inactive.unwrap_or(false),
         },
     )
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 fn create_memory(
     content: String,
     importance: i64,
     memory_type: String,
     tags: Vec<String>,
+    scope: Option<String>,
+    emotion: Option<String>,
+    entities: Option<Vec<String>>,
+    pinned: Option<bool>,
+    locked: Option<bool>,
     app: AppHandle,
     state: State<'_, PanelIpcState>,
 ) -> Result<serde_json::Value, String> {
@@ -766,17 +886,27 @@ fn create_memory(
             importance,
             memory_type,
             tags,
+            scope,
+            emotion,
+            entities: entities.unwrap_or_default(),
+            pinned: pinned.unwrap_or(false),
+            locked: locked.unwrap_or(false),
         },
     )
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 fn update_memory(
     id: i64,
     content: Option<String>,
     importance: Option<i64>,
     memory_type: Option<String>,
     tags: Option<Vec<String>>,
+    emotion: Option<String>,
+    entities: Option<Vec<String>>,
+    pinned: Option<bool>,
+    locked: Option<bool>,
     app: AppHandle,
     state: State<'_, PanelIpcState>,
 ) -> Result<serde_json::Value, String> {
@@ -789,6 +919,10 @@ fn update_memory(
             importance,
             memory_type,
             tags,
+            emotion,
+            entities,
+            pinned,
+            locked,
         },
     )
 }
@@ -801,6 +935,223 @@ fn delete_memory(
 ) -> Result<serde_json::Value, String> {
     let client = state.connect_or_get(&app, None)?;
     execute_json_command(&client, PanelCommand::DeleteMemory { id })
+}
+
+#[tauri::command]
+fn restore_superseded_memory(
+    id: i64,
+    app: AppHandle,
+    state: State<'_, PanelIpcState>,
+) -> Result<serde_json::Value, String> {
+    let client = state.connect_or_get(&app, None)?;
+    execute_json_command(&client, PanelCommand::RestoreSupersededMemory { id })
+}
+
+#[tauri::command]
+fn get_memory_overview(
+    scope: Option<String>,
+    app: AppHandle,
+    state: State<'_, PanelIpcState>,
+) -> Result<serde_json::Value, String> {
+    let client = state.connect_or_get(&app, None)?;
+    execute_json_command(&client, PanelCommand::GetMemoryOverview { scope })
+}
+
+#[tauri::command]
+fn update_core_profile_slot(
+    scope: String,
+    slot_key: String,
+    content: String,
+    locked: bool,
+    app: AppHandle,
+    state: State<'_, PanelIpcState>,
+) -> Result<serde_json::Value, String> {
+    let client = state.connect_or_get(&app, None)?;
+    execute_json_command(
+        &client,
+        PanelCommand::UpdateCoreProfileSlot {
+            scope,
+            slot_key,
+            content,
+            locked,
+        },
+    )
+}
+
+#[tauri::command]
+fn list_diaries(
+    scope: Option<String>,
+    limit: Option<usize>,
+    app: AppHandle,
+    state: State<'_, PanelIpcState>,
+) -> Result<serde_json::Value, String> {
+    let client = state.connect_or_get(&app, None)?;
+    execute_json_command(&client, PanelCommand::ListDiaries { scope, limit })
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+fn upsert_diary(
+    scope: String,
+    diary_date: String,
+    mood: String,
+    title: String,
+    content: String,
+    highlights: Option<Vec<String>>,
+    app: AppHandle,
+    state: State<'_, PanelIpcState>,
+) -> Result<serde_json::Value, String> {
+    let client = state.connect_or_get(&app, None)?;
+    execute_json_command(
+        &client,
+        PanelCommand::UpsertDiary {
+            scope,
+            diary_date,
+            mood,
+            title,
+            content,
+            highlights: highlights.unwrap_or_default(),
+        },
+    )
+}
+
+#[tauri::command]
+fn delete_diary(
+    id: i64,
+    app: AppHandle,
+    state: State<'_, PanelIpcState>,
+) -> Result<serde_json::Value, String> {
+    let client = state.connect_or_get(&app, None)?;
+    execute_json_command(&client, PanelCommand::DeleteDiary { id })
+}
+
+#[tauri::command]
+fn list_lorebook(
+    scope: Option<String>,
+    app: AppHandle,
+    state: State<'_, PanelIpcState>,
+) -> Result<serde_json::Value, String> {
+    let client = state.connect_or_get(&app, None)?;
+    execute_json_command(&client, PanelCommand::ListLorebook { scope })
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+fn upsert_lorebook_entry(
+    id: Option<i64>,
+    scope: String,
+    title: String,
+    keywords: Vec<String>,
+    content: String,
+    priority: i64,
+    enabled: bool,
+    app: AppHandle,
+    state: State<'_, PanelIpcState>,
+) -> Result<serde_json::Value, String> {
+    let client = state.connect_or_get(&app, None)?;
+    execute_json_command(
+        &client,
+        PanelCommand::UpsertLorebookEntry {
+            id,
+            scope,
+            title,
+            keywords,
+            content,
+            priority,
+            enabled,
+        },
+    )
+}
+
+#[tauri::command]
+fn delete_lorebook_entry(
+    id: i64,
+    app: AppHandle,
+    state: State<'_, PanelIpcState>,
+) -> Result<serde_json::Value, String> {
+    let client = state.connect_or_get(&app, None)?;
+    execute_json_command(&client, PanelCommand::DeleteLorebookEntry { id })
+}
+
+#[tauri::command]
+fn list_foresights(
+    scope: Option<String>,
+    include_closed: Option<bool>,
+    app: AppHandle,
+    state: State<'_, PanelIpcState>,
+) -> Result<serde_json::Value, String> {
+    let client = state.connect_or_get(&app, None)?;
+    execute_json_command(
+        &client,
+        PanelCommand::ListForesights {
+            scope,
+            include_closed: include_closed.unwrap_or(false),
+        },
+    )
+}
+
+#[tauri::command]
+fn upsert_foresight(
+    id: Option<i64>,
+    scope: String,
+    content: String,
+    due_at: Option<f64>,
+    expires_at: Option<f64>,
+    app: AppHandle,
+    state: State<'_, PanelIpcState>,
+) -> Result<serde_json::Value, String> {
+    let client = state.connect_or_get(&app, None)?;
+    execute_json_command(
+        &client,
+        PanelCommand::UpsertForesight {
+            id,
+            scope,
+            content,
+            due_at,
+            expires_at,
+        },
+    )
+}
+
+#[tauri::command]
+fn set_foresight_status(
+    id: i64,
+    status: String,
+    app: AppHandle,
+    state: State<'_, PanelIpcState>,
+) -> Result<serde_json::Value, String> {
+    let client = state.connect_or_get(&app, None)?;
+    execute_json_command(&client, PanelCommand::SetForesightStatus { id, status })
+}
+
+#[tauri::command]
+fn delete_foresight(
+    id: i64,
+    app: AppHandle,
+    state: State<'_, PanelIpcState>,
+) -> Result<serde_json::Value, String> {
+    let client = state.connect_or_get(&app, None)?;
+    execute_json_command(&client, PanelCommand::DeleteForesight { id })
+}
+
+#[tauri::command]
+fn trigger_consolidation_now(
+    scope: Option<String>,
+    app: AppHandle,
+    state: State<'_, PanelIpcState>,
+) -> Result<serde_json::Value, String> {
+    let client = state.connect_or_get(&app, None)?;
+    execute_json_command(&client, PanelCommand::TriggerConsolidationNow { scope })
+}
+
+#[tauri::command]
+fn export_memory_markdown(
+    scope: Option<String>,
+    app: AppHandle,
+    state: State<'_, PanelIpcState>,
+) -> Result<serde_json::Value, String> {
+    let client = state.connect_or_get(&app, None)?;
+    execute_json_command(&client, PanelCommand::ExportMemoryMarkdown { scope })
 }
 
 #[tauri::command]
@@ -834,11 +1185,54 @@ fn get_pet_state(app: AppHandle, state: State<'_, PanelIpcState>) -> Result<Stat
     })
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct WizardBoundsState {
+    x: i32,
+    y: i32,
+    width: u32,
+    height: u32,
+    maximized: bool,
+}
+
+fn wizard_state_path() -> std::path::PathBuf {
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.join("wizard_window_state.json")))
+        .unwrap_or_else(|| std::path::PathBuf::from("wizard_window_state.json"))
+}
+
+fn load_wizard_bounds(path: &std::path::Path) -> Option<WizardBoundsState> {
+    let raw = std::fs::read_to_string(path).ok()?;
+    let st: WizardBoundsState = serde_json::from_str(&raw).ok()?;
+    if st.width >= 360 && st.height >= 360 && st.width <= 8192 && st.height <= 8192 {
+        Some(st)
+    } else {
+        None
+    }
+}
+
+fn save_wizard_bounds(path: &std::path::Path, st: &WizardBoundsState) {
+    if let Ok(json) = serde_json::to_string_pretty(st) {
+        let _ = std::fs::write(path, format!("{json}\n"));
+    }
+}
+
 /// Launches the live Tauri v2 GUI panel window.
 pub fn run_gui(cfg: PanelCliConfig) -> Result<(), String> {
     let endpoint = cfg.ipc_endpoint.clone();
     let exit_after_ms = cfg.exit_after_ms;
     let ipc_state = PanelIpcState::new(endpoint);
+    let bounds_path = wizard_state_path();
+    let saved_bounds = load_wizard_bounds(&bounds_path);
+    let normal_bounds = Arc::new(Mutex::new(saved_bounds.clone().unwrap_or(
+        WizardBoundsState {
+            x: 120,
+            y: 120,
+            width: 820,
+            height: 760,
+            maximized: false,
+        },
+    )));
 
     tauri::Builder::default()
         .manage(ipc_state)
@@ -853,6 +1247,15 @@ pub fn run_gui(cfg: PanelCliConfig) -> Result<(), String> {
             set_expression,
             set_standby,
             set_volume,
+            trigger_pet_interaction,
+            update_pet_display,
+            voice_toggle,
+            trigger_watch_now,
+            test_connectivity,
+            check_updates,
+            list_provider_presets,
+            list_voice_packs,
+            list_windows,
             get_config,
             save_config,
             get_timeline,
@@ -860,11 +1263,64 @@ pub fn run_gui(cfg: PanelCliConfig) -> Result<(), String> {
             create_memory,
             update_memory,
             delete_memory,
+            restore_superseded_memory,
+            get_memory_overview,
+            update_core_profile_slot,
+            list_diaries,
+            upsert_diary,
+            delete_diary,
+            list_lorebook,
+            upsert_lorebook_entry,
+            delete_lorebook_entry,
+            list_foresights,
+            upsert_foresight,
+            set_foresight_status,
+            delete_foresight,
+            trigger_consolidation_now,
+            export_memory_markdown,
             clear_memory,
             run_doctor,
             get_pet_state,
         ])
         .setup(move |app| {
+            // Restore wizard_window_state.json normal/maximized geometry
+            if let Some(win) = app.get_webview_window("main") {
+                if let Some(ref b) = saved_bounds {
+                    let _ = win.set_size(tauri::PhysicalSize::new(b.width, b.height));
+                    let _ = win.set_position(tauri::PhysicalPosition::new(b.x, b.y));
+                    if b.maximized {
+                        let _ = win.maximize();
+                    }
+                }
+                let win_for_ev = win.clone();
+                let nb = Arc::clone(&normal_bounds);
+                let bp = bounds_path.clone();
+                win.on_window_event(move |event| match event {
+                    tauri::WindowEvent::Moved(_) | tauri::WindowEvent::Resized(_) => {
+                        let is_max = win_for_ev.is_maximized().unwrap_or(false);
+                        let mut guard = nb.lock().unwrap_or_else(|e| e.into_inner());
+                        guard.maximized = is_max;
+                        if !is_max {
+                            if let Ok(pos) = win_for_ev.outer_position() {
+                                guard.x = pos.x;
+                                guard.y = pos.y;
+                            }
+                            if let Ok(sz) = win_for_ev.outer_size() {
+                                if sz.width >= 360 && sz.height >= 360 {
+                                    guard.width = sz.width;
+                                    guard.height = sz.height;
+                                }
+                            }
+                        }
+                    }
+                    tauri::WindowEvent::CloseRequested { .. } | tauri::WindowEvent::Destroyed => {
+                        let snapshot = nb.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                        save_wizard_bounds(&bp, &snapshot);
+                    }
+                    _ => {}
+                });
+            }
+
             let handle = app.handle().clone();
             std::thread::Builder::new()
                 .name("meapet-panel-ipc-init".to_string())
@@ -1015,6 +1471,7 @@ mod tests {
             last_expression: None,
             last_chat_text: None,
             chat_count: 0,
+            ..PetSnapshot::default()
         }));
 
         let server_state = Arc::clone(&state);
@@ -1028,6 +1485,7 @@ mod tests {
                 text,
                 motion_group,
                 motion_index,
+                ..
             } => {
                 let mut guard = server_state.lock().unwrap();
                 guard.last_chat_text = Some(text.clone());

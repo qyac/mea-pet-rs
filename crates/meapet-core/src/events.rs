@@ -60,6 +60,31 @@ pub enum RuntimeEvent {
         mode: String,
         backend_label: String,
     },
+    VoiceStateChanged {
+        state: String,
+        detail: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        transcript: Option<String>,
+    },
+    PetInteraction {
+        zone: String,
+        display_text: String,
+        mood: String,
+    },
+    DisplayUpdated {
+        size_factor: f32,
+        live2d_scale: f32,
+        live2d_offset: [f32; 2],
+        fps: u32,
+    },
+    MemoryConsolidated {
+        scope: String,
+        memories_added: usize,
+        memories_superseded: usize,
+        profile_updated: usize,
+        diary_updated: bool,
+        foresights_changed: usize,
+    },
 }
 
 impl RuntimeEvent {
@@ -77,6 +102,10 @@ impl RuntimeEvent {
             RuntimeEvent::TurnFailed { .. } => "turn_failed",
             RuntimeEvent::TurnCancelled { .. } => "turn_cancelled",
             RuntimeEvent::ConfigReloaded { .. } => "config_reloaded",
+            RuntimeEvent::VoiceStateChanged { .. } => "voice_state_changed",
+            RuntimeEvent::PetInteraction { .. } => "pet_interaction",
+            RuntimeEvent::DisplayUpdated { .. } => "display_updated",
+            RuntimeEvent::MemoryConsolidated { .. } => "memory_consolidated",
         }
     }
 }

@@ -933,3 +933,153 @@ button:disabled {
   white-space: pre-wrap;
   word-break: break-word;
 }
+
+/* Phase 3 Additions: Attachment Chips, Wizard Fieldsets, Progressive Disclosures & Disclaimer */
+.attach-btn {
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+}
+
+.attachment-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 4px 0;
+}
+
+.attach-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  font-size: 12px;
+  background: var(--surface-elevated);
+  border: 1px solid var(--border-strong);
+  color: var(--text-primary);
+}
+
+.attach-chip-rm {
+  background: transparent;
+  border: none;
+  color: var(--primary);
+  cursor: pointer;
+  font-size: 14px;
+  line-height: 1;
+  padding: 0 2px;
+}
+
+.test-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.wizard-fieldset {
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  padding: 12px 14px;
+  margin: 0;
+  background: rgba(16, 12, 24, 0.35);
+}
+
+.wizard-fieldset > legend {
+  padding: 0 6px;
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--primary);
+}
+
+.disclosure-block {
+  border: 1px solid rgba(70, 56, 92, 0.65);
+  border-radius: var(--radius-sm);
+  padding: 6px 10px;
+  background: rgba(34, 26, 46, 0.55);
+}
+
+.disclosure-body {
+  padding-top: 8px;
+  border-top: 1px solid rgba(70, 56, 92, 0.45);
+  margin-top: 6px;
+}
+
+.disclaimer-box {
+  border: 1px solid rgba(255, 211, 122, 0.35);
+  border-left: 3px solid var(--warning);
+  border-radius: var(--radius-sm);
+  padding: 10px 12px;
+  background: rgba(255, 211, 122, 0.06);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.disclaimer-text {
+  margin: 0;
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+/* Memory v2 Notebook Sub-tabs & Cards */
+.subtab-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding-bottom: 6px;
+  border-bottom: 1px solid var(--border);
+}
+
+.subtab-btn {
+  padding: 6px 12px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 13px;
+  cursor: pointer;
+}
+
+.subtab-btn--active {
+  background: rgba(255, 166, 193, 0.18);
+  border-color: var(--primary);
+  color: var(--text-primary);
+  font-weight: 600;
+}
+
+.mem-subpane {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.mem-form {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.memory-item--pinned {
+  border-left-color: var(--warning);
+}
+
+.memory-item--inactive {
+  opacity: 0.65;
+  border-left-color: var(--text-muted);
+}
+
+.mem-actions {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.export-box {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-strong);
+  background: rgba(16, 12, 24, 0.55);
+}

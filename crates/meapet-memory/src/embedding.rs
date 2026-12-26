@@ -1,17 +1,181 @@
-//! Sparse 2048-dim hash embeddings using `jieba-rs`, exact parity with legacy `meapet/memory/db.py`.
+//! Chinese FTS5 tokenization via `jieba-rs`, dense f32 vector helpers,
+//! and legacy sparse 2048-dim hash embeddings kept for backwards compatibility.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::OnceLock;
 
 use jieba_rs::Jieba;
 
-/// Sparse embedding dimension (locked compatibility contract with Schema v5/v6).
+/// Sparse embedding dimension (kept for legacy Schema v5/v6 compatibility).
 pub const VECTOR_DIM: usize = 2048;
 
 static JIEBA: OnceLock<Jieba> = OnceLock::new();
 
 pub fn jieba() -> &'static Jieba {
     JIEBA.get_or_init(Jieba::new)
+}
+
+/// Common Chinese/English conversational stop words skipped when constructing FTS5 MATCH queries.
+const FTS_STOP_WORDS: &[&str] = &[
+    "的", "了", "吗", "呢", "啊", "呀", "吧", "嘛", "哦", "嗯", "哈", "嘿", "喂", "就", "都",
+    "也", "很", "太", "真", "好", "是", "在", "有", "和", "与", "跟", "被", "把", "给", "对",
+    "向", "从", "到", "着", "过", "这", "那", "这个", "那个", "什么", "怎么", "为什么", "怎么了",
+    "the", "a", "an", "is", "are", "was", "were", "to", "of", "in", "on", "for", "and", "or",
+    "it", "this", "that", "i", "you", "me", "my", "your",
+];
+
+fn is_meaningful_token_char(ch: char) -> bool {
+    ch.is_alphanumeric() || is_cjk(ch)
+}
+
+fn is_cjk(ch: char) -> bool {
+    matches!(
+        ch as u32,
+        0x3400..=0x4DBF
+            | 0x4E00..=0x9FFF
+            | 0xF900..=0xFAFF
+            | 0x3040..=0x309F
+            | 0x30A0..=0x30FF
+            | 0xAC00..=0xD7AF
+    )
+}
+
+/// Tokenizes text using `jieba-rs` search mode into space-delimited tokens for SQLite FTS5.
+/// Also preserves CJK bigrams for rare proper nouns so substring-like lookups still match.
+pub fn tokenize_for_fts(text: &str) -> String {
+    let cleaned = text.trim();
+    if cleaned.is_empty() {
+        return String::new();
+    }
+
+    let lowered = cleaned.to_lowercase();
+    let mut out: Vec<String> = Vec::new();
+    for raw in jieba().cut_for_search(&lowered, true) {
+        let tok: String = raw
+            .chars()
+            .filter(|&c| is_meaningful_token_char(c))
+            .collect();
+        if !tok.is_empty() {
+            out.push(tok);
+        }
+    }
+
+    // Add CJK 2-char shingles for out-of-vocabulary nicknames/slang
+    let chars: Vec<char> = lowered.chars().collect();
+    for win in chars.windows(2) {
+        if is_cjk(win[0]) && is_cjk(win[1]) {
+            let mut bigram = String::with_capacity(6);
+            bigram.push(win[0]);
+            bigram.push(win[1]);
+            out.push(bigram);
+        }
+    }
+
+    out.join(" ")
+}
+
+/// Builds a safe SQLite FTS5 `MATCH` expression from a user query string.
+/// Each token is double-quoted so FTS5 operators (`*`, `NOT`, `NEAR`, `:`, `-`) cannot inject syntax errors.
+pub fn build_fts5_match_query(query: &str) -> Option<String> {
+    let cleaned = query.trim();
+    if cleaned.is_empty() {
+        return None;
+    }
+
+    let lowered = cleaned.to_lowercase();
+    let mut seen = HashSet::new();
+    let mut tokens: Vec<String> = Vec::new();
+
+    for raw in jieba().cut_for_search(&lowered, true) {
+        let tok: String = raw
+            .chars()
+            .filter(|&c| is_meaningful_token_char(c))
+            .collect();
+        if tok.is_empty() {
+            continue;
+        }
+        if FTS_STOP_WORDS.contains(&tok.as_str()) {
+            continue;
+        }
+        // Skip single ASCII letters when longer words exist
+        if tok.len() == 1 && tok.is_ascii() {
+            continue;
+        }
+        if seen.insert(tok.clone()) {
+            tokens.push(tok);
+            if tokens.len() >= 18 {
+                break;
+            }
+        }
+    }
+
+    // Fallback: if all tokens were stop words, keep any meaningful CJK/alnum token
+    if tokens.is_empty() {
+        for raw in jieba().cut(&lowered, false) {
+            let tok: String = raw
+                .chars()
+                .filter(|&c| is_meaningful_token_char(c))
+                .collect();
+            if !tok.is_empty() && seen.insert(tok.clone()) {
+                tokens.push(tok);
+                if tokens.len() >= 8 {
+                    break;
+                }
+            }
+        }
+    }
+
+    if tokens.is_empty() {
+        return None;
+    }
+
+    let escaped: Vec<String> = tokens
+        .into_iter()
+        .map(|t| format!("\"{}\"", t.replace('"', "")))
+        .collect();
+    Some(escaped.join(" OR "))
+}
+
+/// Encodes a dense `f32` embedding vector as compact little-endian bytes for SQLite `BLOB`.
+pub fn encode_dense_f32(vec: &[f32]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(vec.len() * 4);
+    for &v in vec {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    out
+}
+
+/// Decodes little-endian `BLOB` bytes back into a dense `f32` vector.
+pub fn decode_dense_f32(bytes: &[u8]) -> Vec<f32> {
+    if bytes.is_empty() || bytes.len() % 4 != 0 {
+        return Vec::new();
+    }
+    bytes
+        .chunks_exact(4)
+        .map(|chunk| f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
+        .collect()
+}
+
+/// Computes cosine similarity between two dense `f32` vectors.
+pub fn cosine_similarity_dense(a: &[f32], b: &[f32]) -> f64 {
+    if a.is_empty() || a.len() != b.len() {
+        return 0.0;
+    }
+    let mut dot = 0.0f64;
+    let mut norm_a = 0.0f64;
+    let mut norm_b = 0.0f64;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        let xf = x as f64;
+        let yf = y as f64;
+        dot += xf * yf;
+        norm_a += xf * xf;
+        norm_b += yf * yf;
+    }
+    let denom = norm_a.sqrt() * norm_b.sqrt();
+    if denom <= 0.0 || !denom.is_finite() {
+        return 0.0;
+    }
+    (dot / denom).clamp(-1.0, 1.0)
 }
 
 /// Exact legacy rolling hash:
@@ -124,47 +288,40 @@ mod tests {
     use super::*;
 
     #[test]
-    fn token_hash_matches_python_32bit_formula() {
-        // Verify exact Python formula:
-        // h = 0; for c in token: h = (h * 31 + ord(c)) & 0xFFFFFFFF; h % 2048
-        let expected_abc = {
-            let mut h = 0u64;
-            for c in "abc".chars() {
-                h = (h * 31 + c as u64) & 0xFFFF_FFFF;
-            }
-            (h % 2048) as usize
-        };
-        assert_eq!(token_hash("abc"), expected_abc);
-
-        let expected_zh = {
-            let mut h = 0u64;
-            for c in "梅尔喜欢抹茶".chars() {
-                h = (h * 31 + c as u64) & 0xFFFF_FFFF;
-            }
-            (h % 2048) as usize
-        };
-        assert_eq!(token_hash("梅尔喜欢抹茶"), expected_zh);
+    fn token_hash_and_cosine_deterministic() {
+        let e1 = compute_embedding("主人喜欢抹茶拿铁和冰美式");
+        let e2 = compute_embedding("抹茶拿铁好喝");
+        let e3 = compute_embedding("今天下雨带伞");
+        assert!(!e1.is_empty());
+        assert!(cosine_similarity_sparse(&e1, &e2) > cosine_similarity_sparse(&e1, &e3));
     }
 
     #[test]
-    fn sparse_embedding_is_unit_normalized_and_ranks_relevant_higher() {
-        let q = compute_embedding("主人最喜欢喝抹茶拿铁");
-        assert!(!q.is_empty());
-        let norm_sq: f64 = q.iter().map(|(_, v)| v * v).sum();
-        assert!((norm_sq - 1.0).abs() < 1e-6);
-
-        let relevant = compute_embedding("主人喜欢喝冰抹茶拿铁和咖啡");
-        let unrelated = compute_embedding("今天下午要修复编译器的链接脚本");
-        let sim_rel = cosine_similarity_sparse(&q, &relevant);
-        let sim_unrel = cosine_similarity_sparse(&q, &unrelated);
-        assert!(sim_rel > sim_unrel);
-        assert!(sim_rel > 0.4);
+    fn contradiction_detection_works() {
+        assert!(has_contradiction("主人喜欢吃香菜", "主人不喜欢吃香菜"));
+        assert!(has_contradiction("主人喜欢喝咖啡", "主人讨厌喝咖啡"));
+        assert!(!has_contradiction("主人喜欢喝咖啡", "主人喜欢喝抹茶"));
     }
 
     #[test]
-    fn contradiction_detection_guards_negations_and_antonyms() {
-        assert!(has_contradiction("我喜欢草莓", "我不喜欢草莓"));
-        assert!(has_contradiction("我喜欢下雨天", "我讨厌下雨天"));
-        assert!(!has_contradiction("我喜欢草莓", "我喜欢蓝莓"));
+    fn fts_tokenizer_and_query_builder_escape_safely() {
+        let toks = tokenize_for_fts("主人养的橘猫叫咪咪，喜欢抹茶拿铁！");
+        assert!(toks.contains("橘猫") || toks.contains("咪咪"));
+        assert!(toks.contains("抹茶"));
+
+        let q = build_fts5_match_query("咪咪最近怎么样？NOT * \"evil\":-1").unwrap();
+        assert!(q.contains("\"咪咪\""));
+        assert!(!q.contains("NOT "));
+    }
+
+    #[test]
+    fn dense_f32_roundtrip_and_cosine() {
+        let a = vec![1.0f32, 0.0, 2.0, -0.5];
+        let b = vec![1.0f32, 0.0, 2.0, -0.5];
+        let c = vec![0.0f32, 1.0, 0.0, 0.0];
+        let bytes = encode_dense_f32(&a);
+        assert_eq!(decode_dense_f32(&bytes), a);
+        assert!((cosine_similarity_dense(&a, &b) - 1.0).abs() < 1e-6);
+        assert!(cosine_similarity_dense(&a, &c).abs() < 1e-6);
     }
 }

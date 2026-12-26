@@ -1,12 +1,13 @@
 [package]
 name = "meapet-core"
-description = "Headless AppRuntime, event bus, unified capability handlers, and aggregated --doctor JSON diagnostics for MeaPet Phase 1 MVP."
+description = "Headless AppRuntime, event bus, unified capability handlers, Phase 2 ecosystem integration (Hermes/OpenClaw/Vision/Voice/OneBot), and aggregated --doctor JSON diagnostics."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+base64 = "0.22"
 meapet-agent = { path = "../meapet-agent" }
 meapet-audio = { path = "../meapet-audio" }
 meapet-config = { path = "../meapet-config" }
@@ -14,15 +15,22 @@ meapet-conversation = { path = "../meapet-conversation" }
 meapet-direct = { path = "../meapet-direct" }
 meapet-mcp = { path = "../meapet-mcp" }
 meapet-memory = { path = "../meapet-memory" }
+meapet-onebot = { path = "../meapet-onebot" }
 meapet-protocol = { path = "../meapet-protocol" }
 meapet-tts = { path = "../meapet-tts" }
+meapet-vision = { path = "../meapet-vision" }
+meapet-voice = { path = "../meapet-voice" }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = "0.10"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time"] }
 tokio-util = "0.7"
 
 [dev-dependencies]
+aws-lc-rs = "1"
 axum = "0.7"
+base64 = "0.22"
 futures-util = "0.3"
 tokio = { version = "1", features = ["full"] }
 tokio-tungstenite = "0.24"

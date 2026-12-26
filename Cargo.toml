@@ -11,9 +11,12 @@ members = [
     "crates/meapet-live2d-sys",
     "crates/meapet-mcp",
     "crates/meapet-memory",
+    "crates/meapet-onebot",
     "crates/meapet-pet-window",
     "crates/meapet-protocol",
     "crates/meapet-tts",
+    "crates/meapet-vision",
+    "crates/meapet-voice",
     "apps/meapet-desktop",
     "apps/meapet-panel/src-tauri",
 ]

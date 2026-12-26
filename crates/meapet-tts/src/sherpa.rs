@@ -1100,15 +1100,22 @@ mod tests {
 
     #[test]
     fn probe_reports_honest_missing_library_and_missing_model_diagnostics() {
-        let missing_lib = [PathBuf::from(r"d:\mea-pet-rs\nonexistent_sherpa.dll")];
+        let missing_lib = [std::env::temp_dir().join("meapet_nonexistent_sherpa.dll")];
         let status_no_model = probe_sherpa(&missing_lib, None);
         assert!(matches!(status_no_model, SherpaStatus::MissingLibrary { .. }));
 
-        let missing_dir = Path::new(r"d:\mea-pet-rs\nonexistent_onnx_model_dir");
-        let status_missing_model = probe_sherpa(&missing_lib, Some(missing_dir));
+        let missing_dir = std::env::temp_dir().join("meapet_nonexistent_onnx_model_dir");
+        let status_missing_model = probe_sherpa(&missing_lib, Some(&missing_dir));
         assert!(matches!(
             status_missing_model,
             SherpaStatus::MissingModel { .. }
         ));
+    }
+
+    #[test]
+    fn known_file_that_is_not_a_library_is_a_load_failure() {
+        let not_a_lib = [PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml")];
+        let status = probe_sherpa(&not_a_lib, None);
+        assert!(matches!(status, SherpaStatus::LoadFailed { .. }));
     }
 }

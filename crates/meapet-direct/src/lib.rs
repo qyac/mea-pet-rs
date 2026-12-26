@@ -6,6 +6,7 @@
 //!
 //! Strictly UI-free: zero window, graphics, or WebView dependencies.
 
+pub mod embedding;
 pub mod types;
 
 use std::fs;
@@ -18,6 +19,7 @@ use serde_json::{json, Map, Value};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
+pub use embedding::{EmbeddingClient, EmbeddingClientConfig, EmbeddingProtocol};
 pub use types::{
     validate_base_url, CanonicalChatRequest, CanonicalMessage, ContentPart, DirectClientConfig,
     DirectError, DirectProtocol, DirectStreamEvent, MessageContent,
@@ -25,6 +27,7 @@ pub use types::{
 
 const MAX_RETRY_ATTEMPTS: usize = 3;
 const RETRY_BASE_DELAY_MS: u64 = 400;
+const MAX_SSE_LINE_BYTES: usize = 2 * 1024 * 1024;
 const PROTECTED_HEADERS: &[&str] = &[
     "authorization",
     "x-api-key",
@@ -80,6 +83,45 @@ impl DirectClient {
 
     pub fn config(&self) -> &DirectClientConfig {
         &self.config
+    }
+
+    /// Executes a non-streaming (or stream-collected fallback) text completion request,
+    /// suitable for background Sleep-time Consolidation JSON extraction across all 4 protocols.
+    pub async fn complete_text(
+        &self,
+        request: &CanonicalChatRequest,
+        cancel: CancellationToken,
+    ) -> Result<String, DirectError> {
+        let mut req = request.clone();
+        req.stream = false;
+        let (url, mut headers, mut body) = build_request_spec(&self.config, &req)?;
+        headers.insert(ACCEPT, HeaderValue::from_static("application/json"));
+        if let Value::Object(ref mut map) = body {
+            map.remove("stream_options");
+        }
+
+        let send_fut = self.http.post(&url).headers(headers).json(&body).send();
+        let response = tokio::select! {
+            _ = cancel.cancelled() => {
+                return Err(DirectError::new(ErrorCategory::Cancelled, "请求已取消。", false));
+            }
+            res = send_fut => res.map_err(map_reqwest_error)?,
+        };
+
+        let status = response.status().as_u16();
+        if status >= 400 {
+            return Err(map_http_status(status));
+        }
+
+        let payload: Value = response.json().await.map_err(|_| {
+            DirectError::new(
+                ErrorCategory::Protocol,
+                "模型非流式响应 JSON 解析失败。",
+                false,
+            )
+        })?;
+
+        extract_non_streaming_text(self.config.protocol, &payload)
     }
 
     /// Streams canonical events into `tx` until completion, error, or cancellation.
@@ -195,6 +237,13 @@ impl DirectClient {
             };
             let chunk = chunk_res.map_err(map_reqwest_error)?;
             line_buf.extend_from_slice(&chunk);
+            if line_buf.len() > MAX_SSE_LINE_BYTES {
+                return Err(DirectError::new(
+                    ErrorCategory::Protocol,
+                    "模型流式响应单行数据超过安全上限，已中止。",
+                    false,
+                ));
+            }
 
             while let Some(nl_pos) = line_buf.iter().position(|&b| b == b'\n') {
                 let mut raw_line = line_buf.drain(..=nl_pos).collect::<Vec<u8>>();
@@ -848,6 +897,105 @@ fn parse_ollama_line(line: &str) -> Result<Vec<DirectStreamEvent>, DirectError> 
     Ok(events)
 }
 
+fn extract_non_streaming_text(
+    protocol: DirectProtocol,
+    payload: &Value,
+) -> Result<String, DirectError> {
+    match protocol {
+        DirectProtocol::OpenaiChat => {
+            let content = payload
+                .get("choices")
+                .and_then(Value::as_array)
+                .and_then(|arr| arr.first())
+                .and_then(|c| c.get("message"))
+                .and_then(|m| m.get("content"));
+            if let Some(s) = content.and_then(Value::as_str) {
+                return Ok(s.to_string());
+            }
+            if let Some(parts) = content.and_then(Value::as_array) {
+                let mut out = String::new();
+                for p in parts {
+                    if let Some(t) = p.get("text").and_then(Value::as_str) {
+                        out.push_str(t);
+                    }
+                }
+                if !out.is_empty() {
+                    return Ok(out);
+                }
+            }
+            Err(DirectError::new(
+                ErrorCategory::Protocol,
+                "OpenAI 响应中缺少文本内容。",
+                false,
+            ))
+        }
+        DirectProtocol::OpenaiResponses => {
+            if let Some(s) = payload.get("output_text").and_then(Value::as_str) {
+                return Ok(s.to_string());
+            }
+            let mut out = String::new();
+            if let Some(items) = payload.get("output").and_then(Value::as_array) {
+                for item in items {
+                    if let Some(parts) = item.get("content").and_then(Value::as_array) {
+                        for p in parts {
+                            if let Some(t) = p.get("text").and_then(Value::as_str) {
+                                out.push_str(t);
+                            }
+                        }
+                    }
+                }
+            }
+            if !out.is_empty() {
+                Ok(out)
+            } else {
+                Err(DirectError::new(
+                    ErrorCategory::Protocol,
+                    "OpenAI Responses 响应中缺少文本内容。",
+                    false,
+                ))
+            }
+        }
+        DirectProtocol::AnthropicMessages => {
+            let mut out = String::new();
+            if let Some(blocks) = payload.get("content").and_then(Value::as_array) {
+                for b in blocks {
+                    if b.get("type").and_then(Value::as_str) == Some("text") {
+                        if let Some(t) = b.get("text").and_then(Value::as_str) {
+                            out.push_str(t);
+                        }
+                    }
+                }
+            }
+            if !out.is_empty() {
+                Ok(out)
+            } else {
+                Err(DirectError::new(
+                    ErrorCategory::Protocol,
+                    "Anthropic 响应中缺少文本内容。",
+                    false,
+                ))
+            }
+        }
+        DirectProtocol::OllamaChat => {
+            if let Some(s) = payload
+                .get("message")
+                .and_then(|m| m.get("content"))
+                .and_then(Value::as_str)
+            {
+                return Ok(s.to_string());
+            }
+            if let Some(s) = payload.get("response").and_then(Value::as_str) {
+                return Ok(s.to_string());
+            }
+            Err(DirectError::new(
+                ErrorCategory::Protocol,
+                "Ollama 响应中缺少文本内容。",
+                false,
+            ))
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1053,6 +1201,15 @@ mod tests {
     #[test]
     fn rejects_url_with_credentials_or_query() {
         assert!(validate_base_url("https://user:pass@api.example.com/v1").is_err());
+        let cfg = DirectClientConfig::new(
+            DirectProtocol::OpenaiChat,
+            "https://api.example.com/v1",
+            "sk-super-secret-value-999",
+        )
+        .unwrap();
+        let dbg = format!("{cfg:?}");
+        assert!(!dbg.contains("sk-super-secret-value-999"));
+        assert!(dbg.contains("***"));
         assert!(validate_base_url("https://api.example.com/v1?foo=bar").is_err());
         assert!(validate_base_url("ftp://example.com").is_err());
         assert_eq!(

@@ -1,0 +1,23 @@
+[package]
+name = "meapet-onebot"
+description = "Headless OneBot v11 channel (forward/reverse WS, HTTP API/POST) and bidirectional Hub compatible with dsh-onebot-relay for MeaPet."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+axum = { version = "0.7", features = ["ws"] }
+futures-util = "0.3"
+meapet-config = { path = "../meapet-config" }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+subtle = "2"
+tokio = { version = "1", features = ["macros", "rt", "net", "sync", "time"] }
+tokio-tungstenite = { version = "0.24", features = ["rustls-tls-webpki-roots"] }
+tokio-util = "0.7"
+url = "2"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["full"] }

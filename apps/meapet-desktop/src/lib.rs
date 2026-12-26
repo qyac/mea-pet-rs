@@ -4,6 +4,8 @@
 //! native system tray (`tray`), and platform-adaptive speech bubble (`bubble`).
 
 pub mod bubble;
+pub mod context_menu;
+pub mod region_select;
 pub mod tray;
 
 use std::path::PathBuf;
@@ -11,11 +13,21 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use meapet_config::{
+    clamp_position_to_work_areas, load_pet_window_state, save_pet_window_state,
+    state_path_for_config, PetWindowState, ScreenRect, PET_WINDOW_STATE_FILENAME,
+};
 use meapet_core::{run_cli_doctor, AppRuntime, RuntimeEvent, RuntimeOptions};
+use meapet_pet_window::interaction::{PetEvent, PointerButton};
+use meapet_pet_window::platform::monitor_work_areas;
 use meapet_pet_window::{run_pet_window_with_hooks, PetControlHandle, PetWindowConfig, PetWindowHooks};
 use meapet_protocol::{default_endpoint_for_pid, IpcServer, PanelCommand, PetSnapshot};
+use meapet_vision::{NativeScreenCapturer, VisionService};
+#[cfg(target_os = "windows")]
+use meapet_vision::{CaptureScope, ConsentOutcome, ConsentPrompter, ConsentRequest};
 
 use crate::bubble::{PetAnchor, SpeechBubbleHost};
+use crate::context_menu::{show_pet_context_menu, ContextMenuAction, ContextMenuState};
 use crate::tray::{DesktopTray, TrayAction};
 
 /// Parsed CLI options for `meapet-desktop`.
@@ -190,6 +202,13 @@ pub fn run_desktop(cli: DesktopCliConfig) -> Result<(), String> {
         return Ok(());
     }
 
+    let is_gui = !cli.headless && (cli.sprite_path.is_some() || cli.live2d_model_path.is_some());
+    let vision_service = if is_gui {
+        build_gui_vision_service()
+    } else {
+        Arc::new(VisionService::headless_default())
+    };
+
     let rt_opts = RuntimeOptions {
         config_path: cli.config_path.clone(),
         memory_db_path: cli.db_path.clone(),
@@ -199,6 +218,7 @@ pub fn run_desktop(cli: DesktopCliConfig) -> Result<(), String> {
             "png".to_string()
         },
         enable_audio_output: cli.enable_audio,
+        vision_service: Some(vision_service),
         ..RuntimeOptions::headless_in_memory()
     };
 
@@ -208,12 +228,80 @@ pub fn run_desktop(cli: DesktopCliConfig) -> Result<(), String> {
         .clone()
         .unwrap_or_else(|| default_endpoint_for_pid(std::process::id()));
 
-    if cli.headless || (cli.sprite_path.is_none() && cli.live2d_model_path.is_none()) {
+    if !is_gui {
         run_headless_host(app_runtime, &tokio_rt, &endpoint, cli.exit_after_ms)?;
         return Ok(());
     }
 
     run_gui_host(app_runtime, &tokio_rt, cli, &endpoint)
+}
+
+/// Builds a GUI [`VisionService`] backed by a native per-shot privacy confirmation dialog
+/// on Windows (defaulting to Deny / No button; never caches session approval).
+fn build_gui_vision_service() -> Arc<VisionService> {
+    #[cfg(target_os = "windows")]
+    {
+        struct Win32ConsentPrompter;
+        impl ConsentPrompter for Win32ConsentPrompter {
+            fn prompt(&self, request: &ConsentRequest) -> ConsentOutcome {
+                use std::ffi::OsStr;
+                use std::os::windows::ffi::OsStrExt;
+                use std::ptr;
+                use windows_sys::Win32::UI::WindowsAndMessaging::{
+                    MessageBoxW, IDYES, MB_DEFBUTTON2, MB_ICONQUESTION, MB_TOPMOST, MB_YESNO,
+                };
+
+                let scope_desc = request.requested_scope.describe_for_user();
+                let cloud_note = if request.cloud_target {
+                    "\n注意：本次识图将发送至已配置的云端模型（不会写入本地磁盘）。"
+                } else {
+                    "\n本次识图仅在本机内存中处理，不会写入磁盘。"
+                };
+                let body = format!(
+                    "MeaPet 请求执行一次屏幕截图：\n范围：{scope_desc}{cloud_note}\n\n仅对本次请求有效（不会记住授权）。是否允许？"
+                );
+                let title = "MeaPet 隐私确认 · 单次屏幕截图";
+                let w_body: Vec<u16> = OsStr::new(&body).encode_wide().chain(Some(0)).collect();
+                let w_title: Vec<u16> = OsStr::new(title).encode_wide().chain(Some(0)).collect();
+                let res = unsafe {
+                    MessageBoxW(
+                        ptr::null_mut(),
+                        w_body.as_ptr(),
+                        w_title.as_ptr(),
+                        MB_YESNO | MB_ICONQUESTION | MB_TOPMOST | MB_DEFBUTTON2,
+                    )
+                };
+                if res == IDYES {
+                    if matches!(request.requested_scope, CaptureScope::Region { .. }) {
+                        if let Some(region) = crate::region_select::select_screen_region_interactive() {
+                            ConsentOutcome::Approved(CaptureScope::Region { region })
+                        } else {
+                            ConsentOutcome::Denied
+                        }
+                    } else {
+                        ConsentOutcome::Approved(request.requested_scope.clone())
+                    }
+                } else {
+                    ConsentOutcome::Denied
+                }
+            }
+        }
+        Arc::new(VisionService::new(
+            Arc::new(Win32ConsentPrompter),
+            Arc::new(NativeScreenCapturer),
+            Duration::from_secs(30),
+            true,
+        ))
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        Arc::new(VisionService::new(
+            Arc::new(meapet_vision::AlwaysDenyPrompter),
+            Arc::new(NativeScreenCapturer),
+            Duration::from_secs(30),
+            false,
+        ))
+    }
 }
 
 fn run_headless_host(
@@ -249,12 +337,16 @@ fn run_headless_host(
                 last_expression: expr_for_ipc.lock().unwrap().clone(),
                 last_chat_text: chat_for_ipc.lock().unwrap().clone(),
                 chat_count: count_for_ipc.load(Ordering::Acquire),
+                voice_state: rt_for_ipc.voice_state_snapshot(),
+                watcher_enabled: rt_for_ipc.config_snapshot().watcher.enabled,
+                ..PetSnapshot::default()
             };
             match &req.command {
                 PanelCommand::SubmitChat {
                     text,
                     motion_group,
                     motion_index,
+                    ..
                 } => {
                     *chat_for_ipc.lock().unwrap() = Some(text.clone());
                     count_for_ipc.fetch_add(1, Ordering::Relaxed);
@@ -292,10 +384,16 @@ fn run_headless_host(
     let mut rx = runtime.subscribe();
     let srv_for_events = Arc::clone(&server);
     tokio_rt.spawn(async move {
-        while let Ok(ev) = rx.recv().await {
-            let kind = ev.event_kind().to_string();
-            if let Ok(payload) = serde_json::to_value(&ev) {
-                srv_for_events.broadcast_runtime_event(kind, payload);
+        loop {
+            match rx.recv().await {
+                Ok(ev) => {
+                    let kind = ev.event_kind().to_string();
+                    if let Ok(payload) = serde_json::to_value(&ev) {
+                        srv_for_events.broadcast_runtime_event(kind, payload);
+                    }
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
             }
         }
     });
@@ -324,41 +422,100 @@ fn run_gui_host(
     let bubble = Arc::new(SpeechBubbleHost::new(true));
     let control_slot: Arc<Mutex<Option<PetControlHandle>>> = Arc::new(Mutex::new(None));
     let ipc_slot: Arc<Mutex<Option<Arc<IpcServer>>>> = Arc::new(Mutex::new(None));
+    let window_state_path =
+        state_path_for_config(cli.config_path.as_deref(), PET_WINDOW_STATE_FILENAME);
+    let saved_win_state = load_pet_window_state(&window_state_path);
+    let initial_cfg = runtime.config_snapshot();
+    let initial_size_factor = saved_win_state
+        .as_ref()
+        .map(|s| s.size_factor)
+        .unwrap_or(initial_cfg.display.size_factor)
+        .clamp(0.3, 3.0);
+    let initial_standby = saved_win_state
+        .as_ref()
+        .map(|s| s.standby_click_through)
+        .unwrap_or(false);
+    runtime.set_standby(initial_standby);
 
     // Start system tray wired to pet window & AppRuntime
     let ctrl_for_tray = Arc::clone(&control_slot);
     let rt_for_tray = Arc::clone(&runtime);
+    let bubble_for_tray = Arc::clone(&bubble);
     let handle_for_tray = tokio_rt.handle().clone();
-    let _tray = DesktopTray::start("MeaPet · 桌宠运行中", move |action| match action {
+    let tray = Arc::new(DesktopTray::start("MeaPet · 桌宠运行中", move |action| match action {
         TrayAction::ShowPanel => {
-            if let Some(ref ctrl) = *ctrl_for_tray.lock().unwrap() {
+            if let Some(ref ctrl) = *ctrl_for_tray.lock().unwrap_or_else(|e| e.into_inner()) {
                 ctrl.summon_panel("tray_menu");
             }
         }
         TrayAction::ToggleStandbyClickThrough => {
-            if let Some(ref ctrl) = *ctrl_for_tray.lock().unwrap() {
+            if let Some(ref ctrl) = *ctrl_for_tray.lock().unwrap_or_else(|e| e.into_inner()) {
                 ctrl.toggle_standby_click_through();
             }
+        }
+        TrayAction::ToggleVoiceInput => {
+            let rt = Arc::clone(&rt_for_tray);
+            let h = handle_for_tray.clone();
+            let b = Arc::clone(&bubble_for_tray);
+            handle_for_tray.spawn(async move {
+                if let Err(err) = rt.toggle_voice_input("toggle", &h) {
+                    b.show(err, "neutral", Some(4000));
+                }
+            });
+        }
+        TrayAction::WatchScreenNow => {
+            let rt = Arc::clone(&rt_for_tray);
+            let b = Arc::clone(&bubble_for_tray);
+            handle_for_tray.spawn(async move {
+                if let Err(err) = rt.trigger_watch_now(None, None).await {
+                    b.show(err, "neutral", Some(4000));
+                }
+            });
+        }
+        TrayAction::CheckUpdates => {
+            let rt = Arc::clone(&rt_for_tray);
+            let b = Arc::clone(&bubble_for_tray);
+            handle_for_tray.spawn(async move {
+                let res = rt.check_updates().await;
+                let msg = match res.status.as_str() {
+                    "update_available" => format!("发现新版本 {}（当前 {}），请前往 GitHub Release 下载。", res.latest_version, res.current_version),
+                    "up_to_date" => format!("当前已是最新版本 {}。", res.current_version),
+                    _ => format!("检查更新失败：{}", res.error),
+                };
+                b.show(msg, "neutral", Some(6000));
+            });
         }
         TrayAction::CancelTurn => {
             let rt = Arc::clone(&rt_for_tray);
             handle_for_tray.spawn(async move { rt.cancel_current_turn().await });
         }
         TrayAction::Quit => {
-            if let Some(ref ctrl) = *ctrl_for_tray.lock().unwrap() {
+            if let Some(ref ctrl) = *ctrl_for_tray.lock().unwrap_or_else(|e| e.into_inner()) {
                 ctrl.shutdown();
             }
         }
-    });
+    }));
 
-    // Bridge AppRuntime events -> native transparent speech bubble + pet window + IPC panel
+    // Bridge AppRuntime events -> native transparent speech bubble + pet window + tray tooltip + IPC panel
     let mut rx = runtime.subscribe();
     let bubble_for_ev = Arc::clone(&bubble);
     let ctrl_for_ev = Arc::clone(&control_slot);
     let ipc_for_ev = Arc::clone(&ipc_slot);
+    let tray_for_ev = Arc::clone(&tray);
     tokio_rt.spawn(async move {
-        while let Ok(ev) = rx.recv().await {
+        loop {
+            let ev = match rx.recv().await {
+                Ok(ev) => ev,
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+            };
             match &ev {
+                RuntimeEvent::TurnStarted { .. } => {
+                    tray_for_ev.set_tooltip("MeaPet · 思考回复中…");
+                }
+                RuntimeEvent::TurnFinished { .. } | RuntimeEvent::TurnFailed { .. } => {
+                    tray_for_ev.set_tooltip("MeaPet · 桌宠运行中");
+                }
                 RuntimeEvent::BubbleUpdate { text, .. } => {
                     bubble_for_ev.show(text.clone(), "neutral", None);
                 }
@@ -373,22 +530,50 @@ fn run_gui_host(
                         Some(*duration_ms),
                     );
                 }
+                RuntimeEvent::VoiceStateChanged { state, detail, .. } => {
+                    let tip = match state.as_str() {
+                        "listening" => "MeaPet · 正在收音…",
+                        "processing" => "MeaPet · 语音转写中…",
+                        _ => "MeaPet · 桌宠运行中",
+                    };
+                    tray_for_ev.set_tooltip(tip);
+                    if state == "listening" || state == "error" {
+                        bubble_for_ev.show(detail.clone(), "neutral", Some(3000));
+                    }
+                }
+                RuntimeEvent::DisplayUpdated {
+                    size_factor,
+                    live2d_scale,
+                    live2d_offset,
+                    fps,
+                } => {
+                    if let Some(ref ctrl) = *ctrl_for_ev.lock().unwrap_or_else(|e| e.into_inner()) {
+                        ctrl.apply_display_tuning(
+                            Some(*size_factor),
+                            Some(*live2d_scale),
+                            Some(live2d_offset[0]),
+                            Some(live2d_offset[1]),
+                            Some(*fps),
+                        );
+                    }
+                }
                 RuntimeEvent::MoodChanged { mood } => {
-                    if let Some(ref ctrl) = *ctrl_for_ev.lock().unwrap() {
+                    if let Some(ref ctrl) = *ctrl_for_ev.lock().unwrap_or_else(|e| e.into_inner()) {
                         ctrl.set_expression(mood.clone());
                     }
                 }
                 RuntimeEvent::MotionRequested { group, index } => {
-                    if let Some(ref ctrl) = *ctrl_for_ev.lock().unwrap() {
+                    if let Some(ref ctrl) = *ctrl_for_ev.lock().unwrap_or_else(|e| e.into_inner()) {
                         ctrl.trigger_motion(group.clone(), Some(*index));
                     }
                 }
                 RuntimeEvent::TurnCancelled { .. } => {
                     bubble_for_ev.hide();
+                    tray_for_ev.set_tooltip("MeaPet · 桌宠运行中");
                 }
                 _ => {}
             }
-            if let Some(ref server) = *ipc_for_ev.lock().unwrap() {
+            if let Some(ref server) = *ipc_for_ev.lock().unwrap_or_else(|e| e.into_inner()) {
                 if let Ok(payload) = serde_json::to_value(&ev) {
                     server.broadcast_runtime_event(ev.event_kind(), payload);
                 }
@@ -403,6 +588,13 @@ fn run_gui_host(
     };
     let gui_snap = Arc::new(Mutex::new(PetSnapshot {
         render_mode: render_mode.to_string(),
+        standby_click_through: initial_standby,
+        size_factor: initial_size_factor,
+        live2d_scale: initial_cfg.live2d.scale,
+        live2d_offset: [initial_cfg.live2d.offset_x, initial_cfg.live2d.offset_y],
+        fps: cli.fps.unwrap_or(initial_cfg.display.fps),
+        voice_state: "idle".to_string(),
+        watcher_enabled: initial_cfg.watcher.enabled,
         ..PetSnapshot::default()
     }));
 
@@ -426,18 +618,47 @@ fn run_gui_host(
         PetWindowConfig::new(cli.sprite_path.expect("checked above"))
     };
     pet_cfg.width = cli.width;
-    pet_cfg.fps = cli.fps.unwrap_or(30);
+    pet_cfg.fps = cli.fps.unwrap_or(initial_cfg.display.fps);
+    pet_cfg.size_factor = initial_size_factor;
+    pet_cfg.live2d_viewport_scale = initial_cfg.live2d.scale.clamp(0.3, 3.0);
+    pet_cfg.live2d_offset = [initial_cfg.live2d.offset_x, initial_cfg.live2d.offset_y];
+    pet_cfg.initial_standby_click_through = initial_standby;
+    if let Some(ref st) = saved_win_state {
+        let areas: Vec<ScreenRect> = monitor_work_areas()
+            .into_iter()
+            .map(|(x, y, width, height)| ScreenRect {
+                x,
+                y,
+                width,
+                height,
+            })
+            .collect();
+        let est_w = cli.width.unwrap_or(280);
+        let est_h = ((est_w as f32) * 1.4).round() as u32;
+        let clamped = clamp_position_to_work_areas(st.x, st.y, est_w, est_h, &areas);
+        pet_cfg.initial_position = Some(clamped);
+    }
     pet_cfg.ipc_enabled = true;
     pet_cfg.ipc_endpoint = Some(endpoint.to_string());
     pet_cfg.panel_bin = cli.panel_bin;
 
     let rt_handle = tokio_rt.handle().clone();
     let rt_for_ipc = Arc::clone(&runtime);
+    let rt_for_pet_ev = Arc::clone(&runtime);
+    let rt_for_standby = Arc::clone(&runtime);
     let ipc_ready_slot = Arc::clone(&ipc_slot);
     let ctrl_ready_slot = Arc::clone(&control_slot);
+    let ctrl_for_pet_ev = Arc::clone(&control_slot);
     let bubble_for_geom = Arc::clone(&bubble);
+    let bubble_for_menu = Arc::clone(&bubble);
+    let tray_for_standby = Arc::clone(&tray);
     let snap_for_geom = Arc::clone(&gui_snap);
     let snap_for_ipc = Arc::clone(&gui_snap);
+    let snap_for_pet_ev = Arc::clone(&gui_snap);
+    let snap_for_standby = Arc::clone(&gui_snap);
+    let state_path_for_ev = window_state_path.clone();
+    let state_path_for_standby = window_state_path.clone();
+    let handle_for_pet_ev = tokio_rt.handle().clone();
 
     let hooks = PetWindowHooks {
         on_ipc_ready: Some(Arc::new(move |server| {
@@ -459,6 +680,143 @@ fn run_gui_host(
                 height,
             });
         })),
+        on_standby_changed: Some(Arc::new(move |enabled| {
+            rt_for_standby.set_standby(enabled);
+            tray_for_standby.set_tooltip(if enabled {
+                "MeaPet · 待机穿透中（点击可恢复）"
+            } else {
+                "MeaPet · 桌宠运行中"
+            });
+            let (pos, sf) = {
+                let mut s = snap_for_standby.lock().unwrap_or_else(|e| e.into_inner());
+                s.standby_click_through = enabled;
+                (s.window_pos, s.size_factor)
+            };
+            let _ = save_pet_window_state(
+                &state_path_for_standby,
+                &PetWindowState {
+                    x: pos[0],
+                    y: pos[1],
+                    size_factor: sf,
+                    standby_click_through: enabled,
+                },
+            );
+        })),
+        on_pet_event: Some(Arc::new(move |ev| match ev {
+            PetEvent::Click {
+                button: PointerButton::Left,
+                zone,
+                ..
+            } => {
+                let _ = rt_for_pet_ev.trigger_pet_interaction(zone.as_str());
+            }
+            PetEvent::DragEnd {
+                final_window_origin,
+            } => {
+                let (sf, standby) = {
+                    let s = snap_for_pet_ev.lock().unwrap_or_else(|e| e.into_inner());
+                    (s.size_factor, s.standby_click_through)
+                };
+                let _ = save_pet_window_state(
+                    &state_path_for_ev,
+                    &PetWindowState {
+                        x: final_window_origin.x,
+                        y: final_window_origin.y,
+                        size_factor: sf,
+                        standby_click_through: standby,
+                    },
+                );
+            }
+            PetEvent::RightClick { screen, .. } => {
+                let snap = snap_for_pet_ev
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
+                let menu_state = ContextMenuState {
+                    standby_click_through: snap.standby_click_through,
+                    voice_listening: rt_for_pet_ev.voice_state_snapshot() == "listening",
+                    watcher_enabled: rt_for_pet_ev.config_snapshot().watcher.enabled,
+                    size_factor: snap.size_factor,
+                };
+                let ctrl_slot = Arc::clone(&ctrl_for_pet_ev);
+                let rt = Arc::clone(&rt_for_pet_ev);
+                let h = handle_for_pet_ev.clone();
+                let b = Arc::clone(&bubble_for_menu);
+                let snap_slot = Arc::clone(&snap_for_pet_ev);
+                let sp = state_path_for_ev.clone();
+                show_pet_context_menu(screen.x, screen.y, menu_state, move |action| match action {
+                    ContextMenuAction::OpenPanel => {
+                        if let Some(ref c) = *ctrl_slot.lock().unwrap_or_else(|e| e.into_inner()) {
+                            c.summon_panel("context_menu");
+                        }
+                    }
+                    ContextMenuAction::PatHead => {
+                        let _ = rt.trigger_pet_interaction("upper");
+                    }
+                    ContextMenuAction::ToggleVoiceInput => {
+                        if let Err(err) = rt.toggle_voice_input("toggle", &h) {
+                            b.show(err, "neutral", Some(4000));
+                        }
+                    }
+                    ContextMenuAction::WatchScreenNow => {
+                        let rt_c = Arc::clone(&rt);
+                        let b_c = Arc::clone(&b);
+                        h.spawn(async move {
+                            if let Err(err) = rt_c.trigger_watch_now(None, None).await {
+                                b_c.show(err, "neutral", Some(4000));
+                            }
+                        });
+                    }
+                    ContextMenuAction::SetSizeFactor(sf) => {
+                        if let Some(ref c) = *ctrl_slot.lock().unwrap_or_else(|e| e.into_inner()) {
+                            c.apply_display_tuning(Some(sf), None, None, None, None);
+                        }
+                        let (pos, standby) = {
+                            let mut s = snap_slot.lock().unwrap_or_else(|e| e.into_inner());
+                            s.size_factor = sf;
+                            (s.window_pos, s.standby_click_through)
+                        };
+                        let _ = save_pet_window_state(
+                            &sp,
+                            &PetWindowState {
+                                x: pos[0],
+                                y: pos[1],
+                                size_factor: sf,
+                                standby_click_through: standby,
+                            },
+                        );
+                    }
+                    ContextMenuAction::ToggleStandby => {
+                        if let Some(ref c) = *ctrl_slot.lock().unwrap_or_else(|e| e.into_inner()) {
+                            c.toggle_standby_click_through();
+                        }
+                    }
+                    ContextMenuAction::CheckUpdates => {
+                        let rt_c = Arc::clone(&rt);
+                        let b_c = Arc::clone(&b);
+                        h.spawn(async move {
+                            let res = rt_c.check_updates().await;
+                            let msg = match res.status.as_str() {
+                                "update_available" => format!("发现新版本 {}（当前 {}）。", res.latest_version, res.current_version),
+                                "up_to_date" => format!("当前已是最新版本 {}。", res.current_version),
+                                _ => format!("检查更新失败：{}", res.error),
+                            };
+                            b_c.show(msg, "neutral", Some(6000));
+                        });
+                    }
+                    ContextMenuAction::CancelTurn => {
+                        let rt_c = Arc::clone(&rt);
+                        h.spawn(async move { rt_c.cancel_current_turn().await });
+                    }
+                    ContextMenuAction::Quit => {
+                        if let Some(ref c) = *ctrl_slot.lock().unwrap_or_else(|e| e.into_inner()) {
+                            c.shutdown();
+                        }
+                    }
+                });
+            }
+            _ => {}
+        })),
         on_ipc_command: Some(Arc::new(move |req, ctrl| {
             // Window-level commands fall through to pet window's built-in handler
             match &req.command {
@@ -473,13 +831,54 @@ fn run_gui_host(
                 }
                 PanelCommand::SetStandbyClickThrough { enabled } => {
                     snap_for_ipc.lock().unwrap().standby_click_through = *enabled;
+                    rt_for_ipc.set_standby(*enabled);
                     None
                 }
                 PanelCommand::Shutdown => None,
+                PanelCommand::UpdatePetDisplay {
+                    size_factor,
+                    live2d_scale,
+                    live2d_offset_x,
+                    live2d_offset_y,
+                    fps,
+                    ..
+                } => {
+                    ctrl.apply_display_tuning(
+                        *size_factor,
+                        *live2d_scale,
+                        *live2d_offset_x,
+                        *live2d_offset_y,
+                        *fps,
+                    );
+                    {
+                        let mut s = snap_for_ipc.lock().unwrap();
+                        if let Some(sf) = size_factor {
+                            s.size_factor = sf.clamp(0.3, 3.0);
+                        }
+                        if let Some(ls) = live2d_scale {
+                            s.live2d_scale = ls.clamp(0.05, 3.0);
+                        }
+                        if let Some(ox) = live2d_offset_x {
+                            s.live2d_offset[0] = ox.clamp(-1.0, 1.0);
+                        }
+                        if let Some(oy) = live2d_offset_y {
+                            s.live2d_offset[1] = oy.clamp(-1.0, 1.0);
+                        }
+                        if let Some(f) = fps {
+                            s.fps = (*f).clamp(1, 120);
+                        }
+                    }
+                    let snap_clone = Arc::clone(&snap_for_ipc);
+                    let reply = rt_for_ipc.handle_ipc_request(req, &rt_handle, move || {
+                        snap_clone.lock().unwrap().clone()
+                    });
+                    Some(reply)
+                }
                 PanelCommand::SubmitChat {
                     text,
                     motion_group,
                     motion_index,
+                    ..
                 } => {
                     {
                         let mut s = snap_for_ipc.lock().unwrap();
@@ -509,8 +908,21 @@ fn run_gui_host(
 
     let res = run_pet_window_with_hooks(pet_cfg, Some(hooks))
         .map_err(|e| format!("pet window error: {e}"));
+    // Persist final pet window state on clean shutdown
+    {
+        let final_snap = gui_snap.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let _ = save_pet_window_state(
+            &window_state_path,
+            &PetWindowState {
+                x: final_snap.window_pos[0],
+                y: final_snap.window_pos[1],
+                size_factor: final_snap.size_factor,
+                standby_click_through: final_snap.standby_click_through,
+            },
+        );
+    }
     bubble.hide();
-    drop(_tray);
+    drop(tray);
     tokio_rt.block_on(runtime.shutdown());
     res
 }
@@ -620,7 +1032,7 @@ mod tests {
             PetToPanel::JsonResponse { ok, payload, .. } => {
                 assert!(ok);
                 assert_eq!(payload["overall_ready"], true);
-                assert_eq!(payload["memory"]["schema_version"], 6);
+                assert_eq!(payload["memory"]["schema_version"], 7);
             }
             other => panic!("unexpected doctor reply: {other:?}"),
         }
@@ -633,6 +1045,11 @@ mod tests {
                     importance: 4,
                     memory_type: "fact".to_string(),
                     tags: vec!["rust".to_string()],
+                    scope: None,
+                    emotion: None,
+                    entities: Vec::new(),
+                    pinned: false,
+                    locked: false,
                 },
                 Duration::from_secs(2),
             )
@@ -646,6 +1063,9 @@ mod tests {
                     page_size: 10,
                     query: Some("Rust".to_string()),
                     memory_type: None,
+                    scope: None,
+                    pinned_only: false,
+                    include_inactive: false,
                 },
                 Duration::from_secs(2),
             )
@@ -665,6 +1085,7 @@ mod tests {
                     text: "测试全链路闭环".to_string(),
                     motion_group: None,
                     motion_index: None,
+                    attachments: Vec::new(),
                 },
                 Duration::from_secs(2),
             )

@@ -110,6 +110,9 @@ impl CompanionMcpServer {
         let router = Router::new()
             .route("/mcp", post(handle_mcp_request))
             .route("/", post(handle_mcp_request))
+            .layer(axum::extract::DefaultBodyLimit::max(
+                validated.max_body_bytes.saturating_mul(2).max(256 * 1024),
+            ))
             .with_state(state);
 
         let shutdown = CancellationToken::new();

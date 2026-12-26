@@ -61,6 +61,14 @@ pub struct PetWindowConfig {
     pub expression: Option<String>,
     /// Scale multiplier applied to sprite or default Live2D dimensions.
     pub scale: f32,
+    /// Dynamic window size factor (`0.3..=3.0`, default `1.0`).
+    pub size_factor: f32,
+    /// Initial Live2D viewport zoom multiplier (`0.3..=3.0`, default `1.0`).
+    pub live2d_viewport_scale: f32,
+    /// Initial Live2D viewport offset `[x, y]` in normalized coordinates (`-1.0..=1.0`).
+    pub live2d_offset: [f32; 2],
+    /// Initial standby click-through state restored from `pet_window_state.json`.
+    pub initial_standby_click_through: bool,
     /// Explicit width override in physical pixels (preserves aspect ratio when height is omitted).
     pub width: Option<u32>,
     /// Explicit height override in physical pixels (preserves aspect ratio when width is omitted).
@@ -101,6 +109,10 @@ impl PetWindowConfig {
             motion: None,
             expression: None,
             scale: 1.0,
+            size_factor: 1.0,
+            live2d_viewport_scale: 1.0,
+            live2d_offset: [0.0, 0.0],
+            initial_standby_click_through: false,
             width: None,
             height: None,
             alpha_threshold: DEFAULT_ALPHA_THRESHOLD,
@@ -125,6 +137,10 @@ impl PetWindowConfig {
             motion: None,
             expression: None,
             scale: 1.0,
+            size_factor: 1.0,
+            live2d_viewport_scale: 1.0,
+            live2d_offset: [0.0, 0.0],
+            initial_standby_click_through: false,
             width: None,
             height: None,
             alpha_threshold: DEFAULT_ALPHA_THRESHOLD,
@@ -190,6 +206,15 @@ enum PetControlAction {
     TriggerMotion { group: String, index: Option<i32> },
     SetExpression { name: String },
     ToggleStandbyClickThrough,
+    SetStandbyClickThrough { enabled: bool },
+    ApplyDisplayTuning {
+        size_factor: Option<f32>,
+        live2d_scale: Option<f32>,
+        live2d_offset_x: Option<f32>,
+        live2d_offset_y: Option<f32>,
+        fps: Option<u32>,
+    },
+    SetPosition { x: i32, y: i32 },
     RecordChat { text: String },
     Shutdown,
 }
@@ -232,6 +257,37 @@ impl PetControlHandle {
             .send_event(PetUserEvent::Control(PetControlAction::ToggleStandbyClickThrough));
     }
 
+    pub fn set_standby_click_through(&self, enabled: bool) {
+        let _ = self.proxy.send_event(PetUserEvent::Control(
+            PetControlAction::SetStandbyClickThrough { enabled },
+        ));
+    }
+
+    pub fn apply_display_tuning(
+        &self,
+        size_factor: Option<f32>,
+        live2d_scale: Option<f32>,
+        live2d_offset_x: Option<f32>,
+        live2d_offset_y: Option<f32>,
+        fps: Option<u32>,
+    ) {
+        let _ = self.proxy.send_event(PetUserEvent::Control(
+            PetControlAction::ApplyDisplayTuning {
+                size_factor,
+                live2d_scale,
+                live2d_offset_x,
+                live2d_offset_y,
+                fps,
+            },
+        ));
+    }
+
+    pub fn set_position(&self, x: i32, y: i32) {
+        let _ = self
+            .proxy
+            .send_event(PetUserEvent::Control(PetControlAction::SetPosition { x, y }));
+    }
+
     pub fn record_chat(&self, text: impl Into<String>) {
         let _ = self
             .proxy
@@ -252,9 +308,12 @@ pub type ControlReadyHook = Arc<dyn Fn(PetControlHandle) + Send + Sync>;
 pub type IpcCommandHook =
     Arc<dyn Fn(PanelToPet, &PetControlHandle) -> Option<PetToPanel> + Send + Sync>;
 pub type GeometryChangedHook = Arc<dyn Fn(i32, i32, u32, u32) + Send + Sync>;
+pub type PetEventHook = Arc<dyn Fn(PetEvent) + Send + Sync>;
+pub type StandbyChangedHook = Arc<dyn Fn(bool) + Send + Sync>;
 
 /// Optional host hooks enabling `meapet-desktop` to integrate `AppRuntime`, system tray, and floating bubbles
 /// directly with `meapet-pet-window`.
+#[derive(Default)]
 pub struct PetWindowHooks {
     pub on_ipc_ready: Option<IpcReadyHook>,
     pub on_control_ready: Option<ControlReadyHook>,
@@ -263,6 +322,10 @@ pub struct PetWindowHooks {
     pub on_ipc_command: Option<IpcCommandHook>,
     /// Notified whenever the pet window origin or size changes `(x, y, width, height)`.
     pub on_geometry_changed: Option<GeometryChangedHook>,
+    /// Notified on semantic pet interactions (`Click`, `RightClick`, `DoubleClick`, `DragEnd`, etc.).
+    pub on_pet_event: Option<PetEventHook>,
+    /// Notified whenever standby click-through state toggles.
+    pub on_standby_changed: Option<StandbyChangedHook>,
 }
 
 enum PetUserEvent {
@@ -347,7 +410,8 @@ pub fn run_pet_window_with_hooks(
         }
     }
 
-    let (source, initial_size, hit_mask, alpha_stats) = {
+    #[cfg_attr(not(feature = "live2d"), allow(unused_mut))]
+    let (mut source, initial_size, hit_mask, alpha_stats) = {
         #[cfg(feature = "live2d")]
         if let Some(session) = live2d_attempt {
             let (w, h) = session.dimensions();
@@ -480,13 +544,34 @@ pub fn run_pet_window_with_hooks(
         ..InteractionConfig::default()
     });
     let on_geometry_changed = hooks.as_ref().and_then(|h| h.on_geometry_changed.clone());
+    let on_pet_event = hooks.as_ref().and_then(|h| h.on_pet_event.clone());
+    let on_standby_changed = hooks.as_ref().and_then(|h| h.on_standby_changed.clone());
+    let initial_standby = config.initial_standby_click_through;
+    let initial_size_factor = config.size_factor.clamp(0.3, 3.0);
+    let initial_l2d_scale = config.live2d_viewport_scale.clamp(0.3, 3.0);
+    let initial_l2d_offset = [
+        config.live2d_offset[0].clamp(-1.0, 1.0),
+        config.live2d_offset[1].clamp(-1.0, 1.0),
+    ];
+    let initial_fps = config.fps.clamp(1, 120);
+
+    #[cfg(feature = "live2d")]
+    if let RenderSource::Live2d { session, .. } = &mut source {
+        session.set_viewport_tuning(initial_l2d_scale, initial_l2d_offset[0], initial_l2d_offset[1]);
+        session.set_target_fps(initial_fps);
+    }
 
     let mut app = PetWindowApp {
         #[cfg(target_os = "linux")]
         proxy: event_loop.create_proxy(),
         config,
         source,
+        base_window_size: initial_size,
         window_size: initial_size,
+        size_factor: initial_size_factor,
+        live2d_scale: initial_l2d_scale,
+        live2d_offset: initial_l2d_offset,
+        fps: initial_fps,
         hit_mask,
         alpha_stats,
         hit_mask_rect_count,
@@ -495,6 +580,8 @@ pub fn run_pet_window_with_hooks(
         backend: None,
         ipc_server,
         on_geometry_changed,
+        on_pet_event,
+        on_standby_changed,
         spawned_panel: None,
         last_motion: None,
         last_expression: None,
@@ -503,7 +590,7 @@ pub fn run_pet_window_with_hooks(
         window_origin: ScreenPoint { x: 100, y: 100 },
         last_client_cursor: ClientPoint { x: 0, y: 0 },
         has_cursor_moved: false,
-        standby_click_through: false,
+        standby_click_through: initial_standby,
         process_start: start_time,
         window_ready_at: None,
         startup_ms: 0,
@@ -603,7 +690,12 @@ struct PetWindowApp {
     proxy: winit::event_loop::EventLoopProxy<PetUserEvent>,
     config: PetWindowConfig,
     source: RenderSource,
+    base_window_size: (u32, u32),
     window_size: (u32, u32),
+    size_factor: f32,
+    live2d_scale: f32,
+    live2d_offset: [f32; 2],
+    fps: u32,
     hit_mask: AlphaHitMask,
     alpha_stats: AlphaStats,
     hit_mask_rect_count: usize,
@@ -612,6 +704,8 @@ struct PetWindowApp {
     backend: Option<Box<dyn PetRenderer>>,
     ipc_server: Option<Arc<IpcServer>>,
     on_geometry_changed: Option<GeometryChangedHook>,
+    on_pet_event: Option<PetEventHook>,
+    on_standby_changed: Option<StandbyChangedHook>,
     spawned_panel: Option<(Instant, Child)>,
     last_motion: Option<String>,
     last_expression: Option<String>,
@@ -707,7 +801,113 @@ impl PetWindowApp {
             last_expression: expression,
             last_chat_text: self.last_chat_text.clone(),
             chat_count: self.chat_count,
+            size_factor: self.size_factor,
+            live2d_scale: self.live2d_scale,
+            live2d_offset: self.live2d_offset,
+            fps: self.fps,
+            voice_state: "idle".to_string(),
+            watcher_enabled: false,
         }
+    }
+
+    fn apply_display_tuning(
+        &mut self,
+        size_factor: Option<f32>,
+        live2d_scale: Option<f32>,
+        live2d_offset_x: Option<f32>,
+        live2d_offset_y: Option<f32>,
+        fps: Option<u32>,
+    ) -> Result<String, String> {
+        if let Some(sf) = size_factor.filter(|v| v.is_finite()) {
+            let clamped = sf.clamp(0.3, 3.0);
+            let old_sf = self.size_factor.max(0.1);
+            self.size_factor = clamped;
+            #[allow(irrefutable_let_patterns)]
+            if let RenderSource::Static {
+                ref mut frame,
+                ref sprite_path,
+                ..
+            } = self.source
+            {
+                let base_w = ((self.base_window_size.0 as f32) / old_sf).max(16.0);
+                let new_w = (base_w * clamped).round().clamp(48.0, 2400.0) as u32;
+                let new_frame = PremultipliedFrame::load_from_path_with_dims(
+                    sprite_path,
+                    1.0,
+                    Some(new_w),
+                    None,
+                )
+                .map_err(|e| e.to_string())?;
+                let old_w = self.window_size.0 as i32;
+                let old_h = self.window_size.1 as i32;
+                let nw = new_frame.width;
+                let nh = new_frame.height;
+                // Anchor static PNG scaling at bottom-center per docs/design-system/pages/desktop.md
+                let new_x = self.window_origin.x + (old_w - nw as i32) / 2;
+                let new_y = self.window_origin.y + (old_h - nh as i32);
+                self.window_origin = ScreenPoint { x: new_x, y: new_y };
+                self.window_size = (nw, nh);
+                self.base_window_size = (nw, nh);
+                let new_mask = AlphaHitMask::from_rgba(
+                    &new_frame.straight_rgba,
+                    nw,
+                    nh,
+                    self.config.alpha_threshold,
+                );
+                self.hit_mask_rect_count = new_mask.to_rects().len();
+                self.hit_mask = new_mask.clone();
+                if let Some(win) = self.window.as_ref() {
+                    let _ = win.request_inner_size(PhysicalSize::new(nw, nh));
+                }
+                if let Some(backend) = self.backend.as_mut() {
+                    let _ = backend.update_hit_mask(new_mask);
+                    backend
+                        .present(&new_frame, (self.window_origin.x, self.window_origin.y))
+                        .map_err(|e| e.to_string())?;
+                }
+                *frame = new_frame;
+                frame.release_buffers();
+                if let Some(ref cb) = self.on_geometry_changed {
+                    cb(
+                        self.window_origin.x,
+                        self.window_origin.y,
+                        self.window_size.0,
+                        self.window_size.1,
+                    );
+                }
+            }
+        }
+        if let Some(s) = live2d_scale.filter(|v| v.is_finite()) {
+            self.live2d_scale = s.clamp(0.3, 3.0);
+        }
+        if let Some(ox) = live2d_offset_x.filter(|v| v.is_finite()) {
+            self.live2d_offset[0] = ox.clamp(-1.0, 1.0);
+        }
+        if let Some(oy) = live2d_offset_y.filter(|v| v.is_finite()) {
+            self.live2d_offset[1] = oy.clamp(-1.0, 1.0);
+        }
+        if let Some(new_fps) = fps {
+            self.fps = new_fps.clamp(1, 120);
+        }
+        #[cfg(feature = "live2d")]
+        if let RenderSource::Live2d {
+            session,
+            frame_interval,
+            ..
+        } = &mut self.source
+        {
+            session.set_viewport_tuning(
+                self.live2d_scale,
+                self.live2d_offset[0],
+                self.live2d_offset[1],
+            );
+            session.set_target_fps(self.fps);
+            *frame_interval = Duration::from_secs_f64(1.0 / (self.fps as f64));
+        }
+        Ok(format!(
+            "display updated: size_factor={:.2} live2d_scale={:.2} offset=({:.2},{:.2}) fps={}",
+            self.size_factor, self.live2d_scale, self.live2d_offset[0], self.live2d_offset[1], self.fps
+        ))
     }
 
     fn apply_motion(&mut self, group: &str, index: Option<i32>) -> Result<String, String> {
@@ -838,6 +1038,7 @@ impl PetWindowApp {
                 text,
                 motion_group,
                 motion_index,
+                ..
             } => {
                 self.last_chat_text = Some(text.clone());
                 self.chat_count += 1;
@@ -913,6 +1114,9 @@ impl PetWindowApp {
                     .as_mut()
                     .map(|b| b.set_standby_click_through(enabled))
                     .unwrap_or(Ok(()));
+                if let Some(ref cb) = self.on_standby_changed {
+                    cb(enabled);
+                }
                 match res {
                     Ok(()) => {
                         eprintln!("[pet-window] ipc_standby_click_through id={id} enabled={enabled}");
@@ -931,6 +1135,33 @@ impl PetWindowApp {
                     },
                 }
             }
+            PanelCommand::UpdatePetDisplay {
+                size_factor,
+                live2d_scale,
+                live2d_offset_x,
+                live2d_offset_y,
+                fps,
+                ..
+            } => match self.apply_display_tuning(
+                size_factor,
+                live2d_scale,
+                live2d_offset_x,
+                live2d_offset_y,
+                fps,
+            ) {
+                Ok(detail) => PetToPanel::CommandAck {
+                    id,
+                    ok: true,
+                    detail,
+                    state: self.build_snapshot(),
+                },
+                Err(detail) => PetToPanel::CommandAck {
+                    id,
+                    ok: false,
+                    detail,
+                    state: self.build_snapshot(),
+                },
+            },
             PanelCommand::Shutdown => {
                 eprintln!("[pet-window] ipc_shutdown id={id}; exiting");
                 event_loop.exit();
@@ -1022,6 +1253,9 @@ impl PetWindowApp {
 
     fn handle_pet_events(&mut self, events: Vec<PetEvent>, event_loop: &ActiveEventLoop) {
         for event in events {
+            if let Some(ref cb) = self.on_pet_event {
+                cb(event);
+            }
             match event {
                 PetEvent::Click {
                     button,
@@ -1356,6 +1590,44 @@ impl ApplicationHandler<PetUserEvent> for PetWindowApp {
                     if let Some(backend) = self.backend.as_mut() {
                         let _ = backend.set_standby_click_through(self.standby_click_through);
                     }
+                    if let Some(ref cb) = self.on_standby_changed {
+                        cb(self.standby_click_through);
+                    }
+                }
+                PetControlAction::SetStandbyClickThrough { enabled } => {
+                    self.standby_click_through = enabled;
+                    if let Some(backend) = self.backend.as_mut() {
+                        let _ = backend.set_standby_click_through(enabled);
+                    }
+                    if let Some(ref cb) = self.on_standby_changed {
+                        cb(enabled);
+                    }
+                }
+                PetControlAction::ApplyDisplayTuning {
+                    size_factor,
+                    live2d_scale,
+                    live2d_offset_x,
+                    live2d_offset_y,
+                    fps,
+                } => {
+                    let _ = self.apply_display_tuning(
+                        size_factor,
+                        live2d_scale,
+                        live2d_offset_x,
+                        live2d_offset_y,
+                        fps,
+                    );
+                }
+                PetControlAction::SetPosition { x, y } => {
+                    self.window_origin = ScreenPoint { x, y };
+                    if let Some(backend) = self.backend.as_mut() {
+                        let _ = backend.set_position(x, y);
+                    } else if let Some(win) = self.window.as_ref() {
+                        win.set_outer_position(PhysicalPosition::new(x, y));
+                    }
+                    if let Some(ref cb) = self.on_geometry_changed {
+                        cb(x, y, self.window_size.0, self.window_size.1);
+                    }
                 }
                 PetControlAction::RecordChat { text } => {
                     self.last_chat_text = Some(text);
@@ -1507,6 +1779,17 @@ impl ApplicationHandler<PetUserEvent> for PetWindowApp {
             );
         }
 
+        if self.standby_click_through {
+            let _ = backend.set_standby_click_through(true);
+        }
+        if let Some(ref cb) = self.on_geometry_changed {
+            cb(
+                self.window_origin.x,
+                self.window_origin.y,
+                self.window_size.0,
+                self.window_size.1,
+            );
+        }
         self.window = Some(window);
         self.backend = Some(backend);
 

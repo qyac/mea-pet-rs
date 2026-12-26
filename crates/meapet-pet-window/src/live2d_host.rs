@@ -1001,6 +1001,8 @@ mod runtime {
         model_path: PathBuf,
         canvas_pixels: (f32, f32),
         target_fps: u32,
+        viewport_scale: f32,
+        viewport_offset: (f32, f32),
         gl_readback: Vec<u8>,
         frame: PremultipliedFrame,
         first_frame_bgra: Option<Vec<u8>>,
@@ -1118,6 +1120,8 @@ mod runtime {
                 model_path: model_path.to_path_buf(),
                 canvas_pixels: (cw, ch),
                 target_fps: target_fps.clamp(1, 120),
+                viewport_scale: 1.0,
+                viewport_offset: (0.0, 0.0),
                 gl_readback: vec![0u8; byte_len],
                 frame,
                 first_frame_bgra: None,
@@ -1154,6 +1158,22 @@ mod runtime {
 
         pub fn active_expression(&self) -> Option<&str> {
             self.active_expression.as_deref()
+        }
+
+        pub fn set_viewport_tuning(&mut self, scale: f32, offset_x: f32, offset_y: f32) {
+            if scale.is_finite() {
+                self.viewport_scale = scale.clamp(0.3, 3.0);
+            }
+            if offset_x.is_finite() {
+                self.viewport_offset.0 = offset_x.clamp(-1.0, 1.0);
+            }
+            if offset_y.is_finite() {
+                self.viewport_offset.1 = offset_y.clamp(-1.0, 1.0);
+            }
+        }
+
+        pub fn set_target_fps(&mut self, fps: u32) {
+            self.target_fps = fps.clamp(1, 120);
         }
 
         /// Triggers an explicit Live2D motion group and optional index.
@@ -1225,11 +1245,16 @@ mod runtime {
 
             let w = self.fbo.width as i32;
             let h = self.fbo.height as i32;
+            let vw = ((w as f32) * self.viewport_scale).round().max(1.0) as i32;
+            let vh = ((h as f32) * self.viewport_scale).round().max(1.0) as i32;
+            let vx = (((w - vw) as f32) * 0.5 + self.viewport_offset.0 * (w as f32)).round() as i32;
+            let vy = (((h - vh) as f32) * 0.5 - self.viewport_offset.1 * (h as f32)).round() as i32;
             unsafe {
                 (self.gl.bind_framebuffer)(GL_FRAMEBUFFER, self.fbo.fbo);
                 (self.gl.viewport)(0, 0, w, h);
                 (self.gl.clear_color)(0.0, 0.0, 0.0, 0.0);
                 (self.gl.clear)(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
+                (self.gl.viewport)(vx, vy, vw, vh);
             }
 
             self.model

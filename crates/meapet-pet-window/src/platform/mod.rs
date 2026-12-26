@@ -98,3 +98,15 @@ pub fn set_pointer_capture(window: &Window, capture: bool) {
         let _ = (window, capture);
     }
 }
+
+/// Returns visible monitor work areas `(x, y, width, height)` excluding taskbars when supported.
+pub fn monitor_work_areas() -> Vec<(i32, i32, u32, u32)> {
+    #[cfg(target_os = "windows")]
+    {
+        win32::monitor_work_areas()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        Vec::new()
+    }
+}

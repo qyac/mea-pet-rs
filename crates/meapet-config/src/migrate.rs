@@ -11,9 +11,10 @@ use serde_json::{Map, Value};
 use url::Url;
 
 use crate::{
-    AgentConfig, AgentControlConfig, AudioConfig, BubbleDurationConfig, CharacterConfig, ConfigV2,
-    DirectLlmConfig, DisplayConfig, Live2dConfig, LlmConfig, ReferenceAudioConfig, TlsConfig,
-    TtsConfig, UiConfig, SCHEMA_VERSION_V2,
+    AgentConfig, AgentControlConfig, AudioConfig, BubbleDurationConfig, CharacterConfig,
+    ClickFeedbackConfig, ConfigV2, DirectLlmConfig, DisplayConfig, Live2dConfig, LlmConfig,
+    OneBotConfig, ReferenceAudioConfig, TlsConfig, TtsConfig, UiConfig, UpdateConfig,
+    VisionConfig, VoiceInputConfig, WatcherConfig, SCHEMA_VERSION_V2,
 };
 
 /// Result of parsing or migrating a JSON config document.
@@ -195,11 +196,23 @@ pub fn parse_or_migrate_value(value: Value) -> Result<MigrationOutcome, String> 
             if let Some(tok) = str_field_allow_empty(a_obj, "auth_token") {
                 agent.auth_token = tok;
             }
+            if let Some(model) = str_field_allow_empty(a_obj, "model") {
+                agent.model = model;
+            }
             if let Some(did) = str_field_allow_empty(a_obj, "device_id") {
                 agent.device_id = did;
             }
             if let Some(sid) = str_field_allow_empty(a_obj, "session_id") {
                 agent.session_id = sid;
+            }
+            if let Some(skey) = str_field_allow_empty(a_obj, "session_key") {
+                agent.session_key = skey;
+            }
+            if let Some(rsid) = str_field_allow_empty(a_obj, "remote_session_id") {
+                agent.remote_session_id = rsid;
+            }
+            if let Some(ipath) = str_field_allow_empty(a_obj, "identity_path") {
+                agent.identity_path = ipath;
             }
             if let Some(turns) = u64_field(a_obj, "history_turns") {
                 agent.history_turns = (turns as usize).min(100);
@@ -302,7 +315,8 @@ pub fn parse_or_migrate_value(value: Value) -> Result<MigrationOutcome, String> 
             tts.engine = match lowered.as_str() {
                 "mimo" => "mimo".to_string(),
                 "onnx" | "onnx_local" | "sherpa" | "sherpa_onnx" => "sherpa_onnx".to_string(),
-                "vits" | "vits_subprocess" | "gpt_sovits" => "vits_subprocess".to_string(),
+                "gpt_sovits" | "gsv" => "gpt_sovits".to_string(),
+                "vits" | "vits_subprocess" => "vits_subprocess".to_string(),
                 "disabled" | "none" | "off" => "disabled".to_string(),
                 other => other.to_string(),
             };
@@ -363,6 +377,31 @@ pub fn parse_or_migrate_value(value: Value) -> Result<MigrationOutcome, String> 
         }
         if let Some(v) = str_field_allow_empty(tts_obj, "vits_speaker") {
             tts.vits_speaker = v;
+        }
+        if let Some(v) = str_field_allow_empty(tts_obj, "gsv_python") {
+            tts.gsv_python = v;
+        }
+        if let Some(v) = str_field_allow_empty(tts_obj, "gsv_script") {
+            tts.gsv_script = v;
+        }
+        if let Some(v) = str_field_allow_empty(tts_obj, "gsv_root") {
+            tts.gsv_root = v;
+        }
+        if let Some(v) = str_field_allow_empty(tts_obj, "gsv_gpt_path")
+            .or_else(|| str_field_allow_empty(tts_obj, "gpt_path"))
+        {
+            tts.gsv_gpt_path = v;
+        }
+        if let Some(v) = str_field_allow_empty(tts_obj, "gsv_sovits_path")
+            .or_else(|| str_field_allow_empty(tts_obj, "sovits_path"))
+        {
+            tts.gsv_sovits_path = v;
+        }
+        if let Some(v) = bool_field(tts_obj, "prefer_model_target_lang") {
+            tts.translation.prefer_model_target_lang = v;
+        }
+        if let Some(v) = bool_field(tts_obj, "translate_when_unsupported") {
+            tts.translation.translate_when_unsupported = v;
         }
         if let Some(refs) = tts_obj.get("reference_audios").and_then(Value::as_object) {
             let mut map = BTreeMap::new();
@@ -460,7 +499,154 @@ pub fn parse_or_migrate_value(value: Value) -> Result<MigrationOutcome, String> 
         cfg.bubble_duration_ms = bd;
     }
 
-    // Preserve Phase-2 / unknown top-level sections losslessly in `extra`.
+    // --- vision & watcher ---
+    let mut vision = VisionConfig::default();
+    if let Some(v_obj) = root.get("vision").and_then(Value::as_object) {
+        if let Some(v) = bool_field(v_obj, "enabled") {
+            vision.enabled = v;
+        }
+        if let Some(v) = str_field(v_obj, "mode") {
+            let lower = v.to_ascii_lowercase();
+            vision.mode = match lower.as_str() {
+                "inherit" | "relay" => lower,
+                _ => "disabled".to_string(),
+            };
+        }
+        if let Some(v) = bool_field(v_obj, "main_model_supports_images") {
+            vision.main_model_supports_images = v;
+        }
+        if let Some(v) = str_field_allow_empty(v_obj, "backend") {
+            vision.backend = v.to_ascii_lowercase();
+        }
+        if let Some(v) = str_field_allow_empty(v_obj, "model") {
+            vision.model = v;
+        }
+        if let Some(v) = str_field(v_obj, "api_base").or_else(|| str_field(v_obj, "host")) {
+            vision.api_base = v;
+        }
+        if let Some(v) = str_field_allow_empty(v_obj, "api_key") {
+            vision.api_key = v;
+        }
+        if let Some(v) = bool_field(v_obj, "allow_cloud") {
+            vision.allow_cloud = v;
+        }
+        if let Some(v) = str_field(v_obj, "default_scope") {
+            vision.default_scope = v.to_ascii_lowercase();
+        }
+    }
+    let mut watcher = WatcherConfig::default();
+    if let Some(w_obj) = root.get("watcher").and_then(Value::as_object) {
+        if let Some(v) = bool_field(w_obj, "enabled") {
+            watcher.enabled = v;
+        }
+        if let Some(interval) = w_obj.get("interval").and_then(Value::as_object) {
+            if let Some(v) = u64_field(interval, "min_ms") {
+                watcher.min_interval_ms = v.max(10_000);
+            }
+            if let Some(v) = u64_field(interval, "max_ms") {
+                watcher.max_interval_ms = v.max(watcher.min_interval_ms);
+            }
+        }
+        if let Some(v) = bool_field(w_obj, "allow_cloud") {
+            vision.allow_cloud = v;
+        }
+        if let Some(cap) = w_obj.get("capture").and_then(Value::as_object) {
+            if let Some(scope) = str_field(cap, "scope") {
+                vision.default_scope = scope.to_ascii_lowercase();
+            }
+        }
+    }
+    cfg.vision = vision;
+    cfg.watcher = watcher;
+
+    if let Some(cf_val) = root.get("click_feedback") {
+        if let Ok(cf) = serde_json::from_value::<ClickFeedbackConfig>(cf_val.clone()) {
+            cfg.click_feedback = cf;
+        }
+    }
+
+    if let Some(up_val) = root.get("update") {
+        if let Ok(up) = serde_json::from_value::<UpdateConfig>(up_val.clone()) {
+            cfg.update = up;
+        }
+    }
+
+    // --- voice_input ---
+    let mut voice_input = VoiceInputConfig::default();
+    if let Some(vi_obj) = root.get("voice_input").and_then(Value::as_object) {
+        if let Some(v) = bool_field(vi_obj, "enabled") {
+            voice_input.enabled = v;
+        }
+        if let Some(v) = str_field(vi_obj, "language") {
+            voice_input.language = v;
+        }
+        if let Some(v) = bool_field(vi_obj, "auto_send") {
+            voice_input.auto_send = v;
+        }
+        if let Some(v) = str_field(vi_obj, "mode") {
+            let lower = v.to_ascii_lowercase();
+            voice_input.mode = if lower == "hands_free" {
+                "hands_free".to_string()
+            } else {
+                "toggle".to_string()
+            };
+        }
+        if let Some(v) = str_field_allow_empty(vi_obj, "ptt_hotkey") {
+            voice_input.ptt_hotkey = v;
+        }
+        if let Some(v) = u64_field(vi_obj, "echo_gate_tail_ms") {
+            voice_input.echo_gate_tail_ms = v.clamp(50, 2000);
+        }
+        if let Some(vad_obj) = vi_obj.get("vad").and_then(Value::as_object) {
+            if let Some(v) = str_field_allow_empty(vad_obj, "model_path") {
+                voice_input.vad.model_path = v;
+            }
+            if let Some(v) = f64_field(vad_obj, "threshold") {
+                voice_input.vad.threshold = (v as f32).clamp(0.05, 0.99);
+            }
+            if let Some(v) = f64_field(vad_obj, "min_silence_duration") {
+                voice_input.vad.min_silence_duration = (v as f32).clamp(0.05, 10.0);
+            }
+            if let Some(v) = f64_field(vad_obj, "min_speech_duration") {
+                voice_input.vad.min_speech_duration = (v as f32).clamp(0.05, 10.0);
+            }
+            if let Some(v) = f64_field(vad_obj, "max_speech_duration") {
+                voice_input.vad.max_speech_duration = (v as f32).clamp(1.0, 120.0);
+            }
+        }
+        if let Some(ww_obj) = vi_obj.get("wake_word").and_then(Value::as_object) {
+            if let Some(v) = bool_field(ww_obj, "enabled") {
+                voice_input.wake_word.enabled = v;
+            }
+            if let Some(v) = str_field_allow_empty(ww_obj, "model_dir") {
+                voice_input.wake_word.model_dir = v;
+            }
+            if let Some(v) = str_field_allow_empty(ww_obj, "keywords_file") {
+                voice_input.wake_word.keywords_file = v;
+            }
+        }
+    }
+    cfg.voice_input = voice_input;
+
+    // --- onebot ---
+    if let Some(ob_val) = root.get("onebot") {
+        if let Ok(mut ob) = serde_json::from_value::<OneBotConfig>(ob_val.clone()) {
+            let mode = ob.reply_mode.trim().to_ascii_lowercase();
+            ob.reply_mode = match mode.as_str() {
+                "pet" | "hub" | "both" => mode,
+                _ => "pet".to_string(),
+            };
+            ob.self_ids.sort_unstable();
+            ob.self_ids.dedup();
+            ob.allow.users.sort_unstable();
+            ob.allow.users.dedup();
+            ob.allow.group_ids.sort_unstable();
+            ob.allow.group_ids.dedup();
+            cfg.onebot = ob;
+        }
+    }
+
+    // Preserve unknown/future top-level sections losslessly in `extra`.
     const CONSUMED_KEYS: &[&str] = &[
         "schema_version",
         "llm",
@@ -473,6 +659,12 @@ pub fn parse_or_migrate_value(value: Value) -> Result<MigrationOutcome, String> 
         "sprite_dir",
         "live2d",
         "bubble_duration_ms",
+        "vision",
+        "watcher",
+        "click_feedback",
+        "update",
+        "voice_input",
+        "onebot",
     ];
     for (k, v) in root {
         if !CONSUMED_KEYS.contains(&k.as_str()) {

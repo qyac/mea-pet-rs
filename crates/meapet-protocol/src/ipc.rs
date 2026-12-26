@@ -1361,6 +1361,7 @@ mod tests {
             last_expression: None,
             last_chat_text: None,
             chat_count: 0,
+            ..PetSnapshot::default()
         }));
 
         let server_state = Arc::clone(&shared_state);
@@ -1377,6 +1378,7 @@ mod tests {
                 text,
                 motion_group,
                 motion_index,
+                ..
             } => {
                 let mut st = server_state.lock().unwrap();
                 st.last_chat_text = Some(text);
@@ -1468,6 +1470,7 @@ mod tests {
                     text: chinese_msg.to_string(),
                     motion_group: Some("Idle".to_string()),
                     motion_index: Some(0),
+                    attachments: Vec::new(),
                 },
                 Duration::from_secs(2),
             )

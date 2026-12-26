@@ -213,6 +213,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2dbbdc8722ddc7f6da71858a981715a41419aec33c97fee383567cece1b67ba8"
 dependencies = [
  "aws-lc-sys",
+ "untrusted 0.7.1",
  "zeroize",
 ]
 
@@ -236,6 +237,7 @@ checksum = "edca88bc138befd0323b20752846e6587272d3b03b0343c8ea28a6f819e6e71f"
 dependencies = [
  "async-trait",
  "axum-core",
+ "base64 0.22.1",
  "bytes",
  "futures-util",
  "http",
@@ -254,8 +256,10 @@ dependencies = [
  "serde_json",
  "serde_path_to_error",
  "serde_urlencoded",
+ "sha1",
  "sync_wrapper",
  "tokio",
+ "tokio-tungstenite",
  "tower",
  "tower-layer",
  "tower-service",
@@ -1325,6 +1329,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b1f9e3d69d39e4862ffed03ed071a76f9a13ba1d9109d355b0f0aa6b15e393c4"
 dependencies = [
  "futures-core",
+ "futures-sink",
 ]
 
 [[package]]
@@ -2474,12 +2479,15 @@ checksum = "0e7465ac9959cc2b1404e8e2367b43684a6d13790fe23056cc8c6c5a6b7bcb94"
 name = "meapet-agent"
 version = "0.1.0"
 dependencies = [
+ "aws-lc-rs",
+ "base64 0.22.1",
  "futures-util",
  "meapet-protocol",
  "rustls",
  "rustls-pemfile",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tokio",
  "tokio-tungstenite",
  "tokio-util",
@@ -2520,7 +2528,9 @@ dependencies = [
 name = "meapet-core"
 version = "0.1.0"
 dependencies = [
+ "aws-lc-rs",
  "axum",
+ "base64 0.22.1",
  "futures-util",
  "meapet-agent",
  "meapet-audio",
@@ -2529,10 +2539,15 @@ dependencies = [
  "meapet-direct",
  "meapet-mcp",
  "meapet-memory",
+ "meapet-onebot",
  "meapet-protocol",
  "meapet-tts",
+ "meapet-vision",
+ "meapet-voice",
+ "reqwest 0.12.28",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tokio",
  "tokio-tungstenite",
  "tokio-util",
@@ -2549,6 +2564,7 @@ dependencies = [
  "meapet-memory",
  "meapet-pet-window",
  "meapet-protocol",
+ "meapet-vision",
  "serde",
  "serde_json",
  "tokio",
@@ -2623,6 +2639,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "meapet-onebot"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "futures-util",
+ "meapet-config",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
+ "subtle",
+ "tokio",
+ "tokio-tungstenite",
+ "tokio-util",
+ "url",
+]
+
+[[package]]
 name = "meapet-panel"
 version = "0.1.0"
 dependencies = [
@@ -2667,6 +2700,41 @@ dependencies = [
  "libc",
  "meapet-audio",
  "meapet-protocol",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
+ "tokio",
+ "url",
+ "windows-sys 0.59.0",
+]
+
+[[package]]
+name = "meapet-vision"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "base64 0.22.1",
+ "image",
+ "meapet-config",
+ "meapet-direct",
+ "meapet-protocol",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-util",
+ "url",
+ "windows-sys 0.59.0",
+]
+
+[[package]]
+name = "meapet-voice"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "cpal",
+ "libc",
+ "meapet-audio",
+ "meapet-config",
  "reqwest 0.12.28",
  "serde",
  "serde_json",
@@ -3911,6 +3979,7 @@ checksum = "eddd3ca559203180a307f12d114c268abf583f59b03cb906fd0b3ff8646c1147"
 dependencies = [
  "base64 0.22.1",
  "bytes",
+ "futures-channel",
  "futures-core",
  "futures-util",
  "http",
@@ -3988,7 +4057,7 @@ dependencies = [
  "cfg-if",
  "getrandom 0.2.17",
  "libc",
- "untrusted",
+ "untrusted 0.9.0",
  "windows-sys 0.52.0",
 ]
 
@@ -4107,7 +4176,7 @@ dependencies = [
  "aws-lc-rs",
  "ring",
  "rustls-pki-types",
- "untrusted",
+ "untrusted 0.9.0",
 ]
 
 [[package]]
@@ -5309,6 +5378,12 @@ name = "unicode-segmentation"
 version = "1.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8d309bcbf7a8c8c9b320728bfe9b8c49c0f177e26fd5bff47528db4cb7df8ddc"
+
+[[package]]
+name = "untrusted"
+version = "0.7.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a156c684c91ea7d62626509bce3cb4e1d9ed5c4d978f7b4352658f96a4c26b4a"
 
 [[package]]
 name = "untrusted"

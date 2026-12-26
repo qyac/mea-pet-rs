@@ -1,0 +1,30 @@
+[package]
+name = "meapet-vision"
+description = "Headless privacy-first in-memory screen capture, per-shot consent lock, and inherit/relay vision routing for MeaPet."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+base64 = "0.22"
+image = { version = "0.25", default-features = false, features = ["png"] }
+meapet-config = { path = "../meapet-config" }
+meapet-direct = { path = "../meapet-direct" }
+meapet-protocol = { path = "../meapet-protocol" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["macros", "rt", "sync", "time"] }
+tokio-util = "0.7"
+url = "2"
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[dev-dependencies]
+axum = "0.7"
+tokio = { version = "1", features = ["full"] }

@@ -3,7 +3,10 @@
 //! Strictly UI-free: zero window, graphics, or WebView dependencies.
 
 pub mod env;
+pub mod memory;
 pub mod migrate;
+pub mod phase2;
+pub mod phase3;
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -14,7 +17,25 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 pub use env::{is_env_placeholder, parse_env_var_name, redact_secret_for_display, resolve_env, resolve_env_with};
+pub use memory::{
+    MemoryConfig, MemoryEmbeddingConfig, MemoryModelOverride, MemoryRetrievalConfig,
+    SleepConsolidationConfig,
+};
 pub use migrate::{infer_direct_protocol, parse_or_migrate_value, MigrationOutcome};
+pub use phase2::{
+    OneBotAllowConfig, OneBotConfig, OneBotForwardWsConfig, OneBotHttpApiConfig,
+    OneBotHttpPostConfig, OneBotHubConfig, OneBotQueueConfig, OneBotReverseWsConfig, VisionConfig,
+    VoiceInputConfig, VoiceVadConfig, WakeWordConfig,
+};
+pub use phase3::{
+    assert_update_safe, builtin_provider_presets, clamp_position_to_work_areas,
+    detect_preset_by_url, is_protected_relpath, load_pet_window_state, load_wizard_window_state,
+    preset_by_id, save_pet_window_state, save_wizard_window_state, state_path_for_config,
+    ClickFeedbackConfig, PetWindowState, ProviderPreset, ScreenRect, TtsTranslationConfig,
+    UpdateConfig, UpdateProtectedError, VoiceAsrConfig, WatcherConfig, WizardWindowState,
+    ACQUISITION_CHANNELS, PAID_CHANNEL_NOTICE, PET_WINDOW_STATE_FILENAME, UPDATE_PROTECTED,
+    WIZARD_WINDOW_STATE_FILENAME,
+};
 
 /// Current configuration schema version.
 pub const SCHEMA_VERSION_V2: u32 = 2;
@@ -46,7 +67,21 @@ pub struct ConfigV2 {
     pub live2d: Live2dConfig,
     #[serde(default)]
     pub bubble_duration_ms: BubbleDurationConfig,
-    /// Losslessly preserves Phase 2 or custom sections (`onebot`, `vision`, `watcher`, etc.).
+    #[serde(default)]
+    pub vision: VisionConfig,
+    #[serde(default)]
+    pub voice_input: VoiceInputConfig,
+    #[serde(default)]
+    pub onebot: OneBotConfig,
+    #[serde(default)]
+    pub click_feedback: ClickFeedbackConfig,
+    #[serde(default)]
+    pub watcher: WatcherConfig,
+    #[serde(default)]
+    pub update: UpdateConfig,
+    #[serde(default)]
+    pub memory: MemoryConfig,
+    /// Losslessly preserves custom or legacy extension sections (`fidus`, etc.).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub extra: BTreeMap<String, Value>,
 }
@@ -64,6 +99,13 @@ impl Default for ConfigV2 {
             character: CharacterConfig::default(),
             live2d: Live2dConfig::default(),
             bubble_duration_ms: BubbleDurationConfig::default(),
+            vision: VisionConfig::default(),
+            voice_input: VoiceInputConfig::default(),
+            onebot: OneBotConfig::default(),
+            click_feedback: ClickFeedbackConfig::default(),
+            watcher: WatcherConfig::default(),
+            update: UpdateConfig::default(),
+            memory: MemoryConfig::default(),
             extra: BTreeMap::new(),
         }
     }
@@ -185,7 +227,7 @@ impl Default for TlsConfig {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct AgentConfig {
-    /// Phase 1: `"agent_link"` (Phase 2 adds `"hermes"`, `"openclaw"`).
+    /// `"agent_link"` | `"hermes"` | `"openclaw"`
     #[serde(default = "default_agent_kind")]
     pub kind: String,
     #[serde(default = "default_agent_url")]
@@ -193,10 +235,22 @@ pub struct AgentConfig {
     /// May hold `$AGENT_LINK_TOKEN` or `${MEAPET_AGENT_TOKEN}` placeholder.
     #[serde(default = "default_agent_token")]
     pub auth_token: String,
+    /// Optional model override (used by Hermes `session.create`).
+    #[serde(default)]
+    pub model: String,
     #[serde(default)]
     pub device_id: String,
     #[serde(default)]
     pub session_id: String,
+    /// OpenClaw Gateway session routing key (auto-generated when empty).
+    #[serde(default)]
+    pub session_key: String,
+    /// Persistent Hermes `stored_session_id` written back by adapter on create/resume.
+    #[serde(default)]
+    pub remote_session_id: String,
+    /// Optional explicit path for OpenClaw Ed25519 device identity JSON file.
+    #[serde(default)]
+    pub identity_path: String,
     #[serde(default = "default_history_turns")]
     pub history_turns: usize,
     #[serde(default = "default_timeout_seconds")]
@@ -228,8 +282,12 @@ impl Default for AgentConfig {
             kind: default_agent_kind(),
             base_url: default_agent_url(),
             auth_token: default_agent_token(),
+            model: String::new(),
             device_id: String::new(),
             session_id: String::new(),
+            session_key: String::new(),
+            remote_session_id: String::new(),
+            identity_path: String::new(),
             history_turns: default_history_turns(),
             timeout_seconds: default_timeout_seconds(),
             allow_insecure_ws: false,
@@ -416,6 +474,48 @@ pub struct TtsConfig {
     pub vits_config: String,
     #[serde(default = "default_vits_speaker")]
     pub vits_speaker: String,
+    // external GPT-SoVITS subprocess config (Phase 3C)
+    #[serde(default)]
+    pub gsv_python: String,
+    #[serde(default)]
+    pub gsv_script: String,
+    #[serde(default)]
+    pub gsv_root: String,
+    #[serde(default)]
+    pub gsv_gpt_path: String,
+    #[serde(default)]
+    pub gsv_sovits_path: String,
+    #[serde(default = "default_gsv_timeout")]
+    pub gsv_timeout_seconds: u64,
+    #[serde(default = "default_gsv_top_k")]
+    pub gsv_top_k: u32,
+    #[serde(default = "default_gsv_top_p")]
+    pub gsv_top_p: f32,
+    #[serde(default = "default_gsv_temperature")]
+    pub gsv_temperature: f32,
+    #[serde(default = "default_speed")]
+    pub gsv_speed: f32,
+    #[serde(default = "default_gsv_sample_steps")]
+    pub gsv_sample_steps: u32,
+    // cross-language non-LLM TTS translation config (Phase 3C)
+    #[serde(default)]
+    pub translation: TtsTranslationConfig,
+}
+
+fn default_gsv_timeout() -> u64 {
+    120
+}
+fn default_gsv_top_k() -> u32 {
+    5
+}
+fn default_gsv_top_p() -> f32 {
+    1.0
+}
+fn default_gsv_temperature() -> f32 {
+    1.0
+}
+fn default_gsv_sample_steps() -> u32 {
+    32
 }
 
 fn default_tts_engine() -> String {
@@ -470,6 +570,18 @@ impl Default for TtsConfig {
             vits_model: String::new(),
             vits_config: String::new(),
             vits_speaker: default_vits_speaker(),
+            gsv_python: String::new(),
+            gsv_script: String::new(),
+            gsv_root: String::new(),
+            gsv_gpt_path: String::new(),
+            gsv_sovits_path: String::new(),
+            gsv_timeout_seconds: default_gsv_timeout(),
+            gsv_top_k: default_gsv_top_k(),
+            gsv_top_p: default_gsv_top_p(),
+            gsv_temperature: default_gsv_temperature(),
+            gsv_speed: 1.0,
+            gsv_sample_steps: default_gsv_sample_steps(),
+            translation: TtsTranslationConfig::default(),
         }
     }
 }
@@ -560,6 +672,12 @@ pub struct Live2dConfig {
     pub model_dir: String,
     #[serde(default = "default_live2d_scale")]
     pub scale: f32,
+    /// Horizontal viewport offset in normalized canvas coordinates (`-1.0..=1.0`).
+    #[serde(default)]
+    pub offset_x: f32,
+    /// Vertical viewport offset in normalized canvas coordinates (`-1.0..=1.0`).
+    #[serde(default)]
+    pub offset_y: f32,
 }
 
 fn default_live2d_dir() -> String {
@@ -575,6 +693,8 @@ impl Default for Live2dConfig {
             enabled: false,
             model_dir: default_live2d_dir(),
             scale: default_live2d_scale(),
+            offset_x: 0.0,
+            offset_y: 0.0,
         }
     }
 }
@@ -658,15 +778,80 @@ impl ConfigV2 {
         let pretty = serde_json::to_string_pretty(&copy)
             .map_err(|e| format!("failed to serialize ConfigV2: {e}"))?;
 
-        let tmp_path = path.with_extension("json.tmp");
-        fs::write(&tmp_path, format!("{pretty}\n"))
-            .map_err(|e| format!("failed to write temp config '{}': {e}", tmp_path.display()))?;
-        // On Windows, fs::rename fails if target exists; remove or overwrite safely.
-        if path.exists() {
-            let _ = fs::remove_file(path);
+        let file_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("config.json");
+        let tmp_path = path
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join(format!(".{file_name}.{}.tmp", std::process::id()));
+
+        #[cfg(unix)]
+        {
+            use std::io::Write;
+            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+            let mut f = fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .mode(0o600)
+                .open(&tmp_path)
+                .map_err(|e| format!("failed to open temp config '{}': {e}", tmp_path.display()))?;
+            f.write_all(format!("{pretty}\n").as_bytes())
+                .and_then(|_| f.sync_all())
+                .map_err(|e| format!("failed to write temp config '{}': {e}", tmp_path.display()))?;
+            let _ = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600));
+            fs::rename(&tmp_path, path).map_err(|e| {
+                let _ = fs::remove_file(&tmp_path);
+                format!("failed to replace config '{}': {e}", path.display())
+            })?;
         }
-        fs::rename(&tmp_path, path)
-            .map_err(|e| format!("failed to replace config '{}': {e}", path.display()))?;
+        #[cfg(windows)]
+        {
+            use std::os::windows::ffi::OsStrExt;
+            const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
+            const MOVEFILE_WRITE_THROUGH: u32 = 0x8;
+            #[link(name = "kernel32")]
+            extern "system" {
+                fn MoveFileExW(
+                    lp_existing_file_name: *const u16,
+                    lp_new_file_name: *const u16,
+                    dw_flags: u32,
+                ) -> i32;
+            }
+            fs::write(&tmp_path, format!("{pretty}\n")).map_err(|e| {
+                format!("failed to write temp config '{}': {e}", tmp_path.display())
+            })?;
+            let src_w: Vec<u16> = tmp_path
+                .as_os_str()
+                .encode_wide()
+                .chain(Some(0))
+                .collect();
+            let dst_w: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+            let ok = unsafe {
+                MoveFileExW(
+                    src_w.as_ptr(),
+                    dst_w.as_ptr(),
+                    MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+                )
+            };
+            if ok == 0 {
+                let err = std::io::Error::last_os_error();
+                let _ = fs::remove_file(&tmp_path);
+                return Err(format!("failed to atomically replace config '{}': {err}", path.display()));
+            }
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            fs::write(&tmp_path, format!("{pretty}\n")).map_err(|e| {
+                format!("failed to write temp config '{}': {e}", tmp_path.display())
+            })?;
+            fs::rename(&tmp_path, path).map_err(|e| {
+                let _ = fs::remove_file(&tmp_path);
+                format!("failed to replace config '{}': {e}", path.display())
+            })?;
+        }
         Ok(())
     }
 
@@ -677,10 +862,14 @@ impl ConfigV2 {
         copy.llm.agent.auth_token = redact_secret_for_display(&copy.llm.agent.auth_token);
         copy.agent_control.auth_token = redact_secret_for_display(&copy.agent_control.auth_token);
         copy.tts.api_key = redact_secret_for_display(&copy.tts.api_key);
+        copy.vision = copy.vision.redacted();
+        copy.voice_input = copy.voice_input.redacted();
+        copy.onebot = copy.onebot.redacted();
+        copy.memory = copy.memory.redacted();
         copy
     }
 
-    /// Generates an installation-local ID when `device_id` or `session_id` is empty.
+    /// Generates installation-local IDs when `device_id`, `session_id`, or OpenClaw `session_key` is empty.
     pub fn ensure_runtime_ids(&mut self) -> bool {
         let mut changed = false;
         if self.llm.agent.device_id.trim().is_empty() {
@@ -689,6 +878,12 @@ impl ConfigV2 {
         }
         if self.llm.agent.session_id.trim().is_empty() {
             self.llm.agent.session_id = format!("meapet-sess-{}", generate_hex_id(12));
+            changed = true;
+        }
+        if self.llm.agent.kind.eq_ignore_ascii_case("openclaw")
+            && self.llm.agent.session_key.trim().is_empty()
+        {
+            self.llm.agent.session_key = format!("meapet-oc-{}", generate_hex_id(12));
             changed = true;
         }
         changed
@@ -803,7 +998,8 @@ mod tests {
         assert_eq!(cfg.tts.engine, "sherpa_onnx");
         assert_eq!(cfg.tts.api_key, "$MIMO_KEY");
         assert_eq!(cfg.audio.tts_volume_percent, 72);
-        assert!(cfg.extra.contains_key("onebot"));
+        assert!(!cfg.onebot.enabled);
+        assert_eq!(cfg.onebot.reply_mode, "pet");
 
         // Verify disk file preserves placeholders verbatim and does not contain resolved secrets
         let saved_text = fs::read_to_string(&cfg_path).unwrap();
@@ -854,7 +1050,10 @@ mod tests {
 
     #[test]
     fn migrates_real_legacy_config_example_fixture() {
-        let legacy_path = Path::new(r"d:\githb\mea-pet-public\config.example.json");
+        let Ok(raw_path) = std::env::var("MEAPET_LEGACY_CONFIG_PATH") else {
+            return;
+        };
+        let legacy_path = Path::new(&raw_path);
         if !legacy_path.exists() {
             return;
         }
@@ -868,7 +1067,75 @@ mod tests {
             "$MEA_PET_HERMES_DASHBOARD_SESSION_TOKEN"
         );
         assert_eq!(out.config.character.name, "梅尔");
-        assert!(out.config.extra.contains_key("onebot"));
-        assert!(out.config.extra.contains_key("vision"));
+        assert!(!out.config.onebot.enabled);
+        assert_eq!(out.config.onebot.reverse_ws.port, 14321);
+        assert_eq!(out.config.vision.mode, "disabled");
+        assert!(!out.config.vision.allow_cloud);
+        assert!(!out.config.voice_input.enabled);
+        assert!(!out.config.voice_input.wake_word.enabled);
+        assert_eq!(out.config.voice_input.echo_gate_tail_ms, 300);
+    }
+
+    #[test]
+    fn phase2_redaction_masks_vision_and_all_onebot_tokens_preserving_env() {
+        let mut cfg = ConfigV2::default();
+        cfg.vision.api_key = "sk-plaintext-vision".to_string();
+        cfg.onebot.forward_ws.access_token = "fwd-secret".to_string();
+        cfg.onebot.reverse_ws.access_token = "rev-secret".to_string();
+        cfg.onebot.http_api.access_token = "api-secret".to_string();
+        cfg.onebot.http_post.access_token = "post-secret".to_string();
+        cfg.onebot.hub.access_token = "hub-secret".to_string();
+        cfg.onebot.hub.push_token = "push-secret".to_string();
+        let red = cfg.redacted();
+        assert_eq!(red.vision.api_key, "***");
+        assert_eq!(red.onebot.forward_ws.access_token, "***");
+        assert_eq!(red.onebot.reverse_ws.access_token, "***");
+        assert_eq!(red.onebot.http_api.access_token, "***");
+        assert_eq!(red.onebot.http_post.access_token, "***");
+        assert_eq!(red.onebot.hub.access_token, "***");
+        assert_eq!(red.onebot.hub.push_token, "***");
+
+        cfg.vision.api_key = "$VISION_API_KEY".to_string();
+        assert_eq!(cfg.redacted().vision.api_key, "$VISION_API_KEY");
+    }
+
+    #[test]
+    fn v1_migration_does_not_duplicate_phase3_sections_into_extra() {
+        let legacy = serde_json::json!({
+            "click_feedback": {
+                "enabled": true,
+                "cooldown_ms": 2000,
+                "weights": { "preset": 100, "crawler": 50, "poetry": 25 },
+                "crawler_api_key": "legacy-ignored"
+            },
+            "watcher": {
+                "enabled": false,
+                "interval": { "min_ms": 90000, "max_ms": 180000 }
+            },
+            "update": {
+                "include_prerelease": true,
+                "release_api_url": "https://example.invalid/releases/latest"
+            },
+            "custom_future_section": { "flag": true }
+        });
+        let out = parse_or_migrate_value(legacy).unwrap();
+        assert!(out.migrated_from_v1);
+        assert_eq!(out.config.click_feedback.cooldown_ms, 2000);
+        assert_eq!(out.config.watcher.min_interval_ms, 90000);
+        assert!(out.config.update.include_prerelease);
+        assert_eq!(
+            out.config.update.release_api_url,
+            "https://example.invalid/releases/latest"
+        );
+        assert!(!out.config.extra.contains_key("click_feedback"));
+        assert!(!out.config.extra.contains_key("watcher"));
+        assert!(!out.config.extra.contains_key("update"));
+        assert!(out.config.extra.contains_key("custom_future_section"));
+
+        // Serializing must not emit duplicate top-level keys.
+        let serialized = serde_json::to_string(&out.config).unwrap();
+        assert_eq!(serialized.matches("\"click_feedback\":").count(), 1);
+        assert_eq!(serialized.matches("\"watcher\":").count(), 1);
+        assert_eq!(serialized.matches("\"update\":").count(), 1);
     }
 }

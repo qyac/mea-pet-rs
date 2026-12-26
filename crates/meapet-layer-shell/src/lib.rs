@@ -1,6 +1,6 @@
 //! MeaPet Wayland `zwlr_layer_shell_v1` transparent overlay and click-through bridge.
 //!
-//! Migrated from `d:\githb\mea-pet-public\native\layer_shell`:
+//! Migrated from legacy `mea-pet-public` (`native/layer_shell`):
 //! - On **Linux** (`target_os = "linux"`), drives a single Wayland connection +
 //!   dedicated socket pump thread + 3-slot `wl_shm` `memfd` buffer ring with
 //!   panic-guarded poison/recovery semantics.

@@ -9,7 +9,9 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 /// Maximum allowed size of a single NDJSON IPC frame (excluding the trailing `\n`).
-pub const MAX_IPC_FRAME_BYTES: usize = 64 * 1024;
+/// Sized to 4 MiB so in-memory image/file chat attachments can traverse the local IPC pipe
+/// safely without touching disk while still preventing unbounded allocations.
+pub const MAX_IPC_FRAME_BYTES: usize = 4 * 1024 * 1024;
 
 /// Returns current wall-clock timestamp in nanoseconds since `UNIX_EPOCH`.
 pub fn unix_nanos_now() -> u64 {
@@ -19,8 +21,27 @@ pub fn unix_nanos_now() -> u64 {
         .unwrap_or(0)
 }
 
+/// In-memory attachment sent from `meapet-panel` to `meapet-desktop` (never written to disk).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatAttachment {
+    pub file_name: String,
+    pub media_type: String,
+    /// Base64-encoded bytes (image or small text document).
+    pub base64_data: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
+}
+
+fn default_snapshot_scale() -> f32 {
+    1.0
+}
+
+fn default_snapshot_fps() -> u32 {
+    30
+}
+
 /// Snapshot of pet window state returned in `CommandAck` and `StateSnapshot`.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PetSnapshot {
     pub render_mode: String,
     pub window_pos: [i32; 2],
@@ -30,10 +51,43 @@ pub struct PetSnapshot {
     pub last_expression: Option<String>,
     pub last_chat_text: Option<String>,
     pub chat_count: u64,
+    #[serde(default = "default_snapshot_scale")]
+    pub size_factor: f32,
+    #[serde(default = "default_snapshot_scale")]
+    pub live2d_scale: f32,
+    #[serde(default)]
+    pub live2d_offset: [f32; 2],
+    #[serde(default = "default_snapshot_fps")]
+    pub fps: u32,
+    #[serde(default)]
+    pub voice_state: String,
+    #[serde(default)]
+    pub watcher_enabled: bool,
+}
+
+impl Default for PetSnapshot {
+    fn default() -> Self {
+        Self {
+            render_mode: String::new(),
+            window_pos: [0, 0],
+            window_size: [0, 0],
+            standby_click_through: false,
+            last_motion: None,
+            last_expression: None,
+            last_chat_text: None,
+            chat_count: 0,
+            size_factor: 1.0,
+            live2d_scale: 1.0,
+            live2d_offset: [0.0, 0.0],
+            fps: 30,
+            voice_state: "idle".to_string(),
+            watcher_enabled: false,
+        }
+    }
 }
 
 /// Command payload sent from `meapet-panel` to `meapet-pet-window` / `meapet-desktop`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "cmd", rename_all = "snake_case")]
 pub enum PanelCommand {
     Ping,
@@ -44,6 +98,8 @@ pub enum PanelCommand {
         motion_group: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         motion_index: Option<i32>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        attachments: Vec<ChatAttachment>,
     },
     CancelTurn,
     TriggerMotion {
@@ -59,6 +115,39 @@ pub enum PanelCommand {
     SetVolume {
         tts_volume_percent: u8,
     },
+    TriggerPetInteraction {
+        zone: String,
+    },
+    UpdatePetDisplay {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        size_factor: Option<f32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        live2d_scale: Option<f32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        live2d_offset_x: Option<f32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        live2d_offset_y: Option<f32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fps: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reduced_motion: Option<bool>,
+    },
+    VoiceToggle {
+        action: String,
+    },
+    TriggerWatchNow {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        scope: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        application: Option<String>,
+    },
+    TestConnectivity {
+        target: String,
+    },
+    CheckUpdates,
+    ListProviderPresets,
+    ListVoicePacks,
+    ListWindows,
     GetConfig,
     SaveConfig {
         config_json: String,
@@ -74,6 +163,12 @@ pub enum PanelCommand {
         query: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         memory_type: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        scope: Option<String>,
+        #[serde(default)]
+        pinned_only: bool,
+        #[serde(default)]
+        include_inactive: bool,
     },
     CreateMemory {
         content: String,
@@ -81,6 +176,16 @@ pub enum PanelCommand {
         memory_type: String,
         #[serde(default)]
         tags: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        scope: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        emotion: Option<String>,
+        #[serde(default)]
+        entities: Vec<String>,
+        #[serde(default)]
+        pinned: bool,
+        #[serde(default)]
+        locked: bool,
     },
     UpdateMemory {
         id: i64,
@@ -92,9 +197,96 @@ pub enum PanelCommand {
         memory_type: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         tags: Option<Vec<String>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        emotion: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        entities: Option<Vec<String>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pinned: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        locked: Option<bool>,
     },
     DeleteMemory {
         id: i64,
+    },
+    RestoreSupersededMemory {
+        id: i64,
+    },
+    GetMemoryOverview {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        scope: Option<String>,
+    },
+    UpdateCoreProfileSlot {
+        scope: String,
+        slot_key: String,
+        content: String,
+        locked: bool,
+    },
+    ListDiaries {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        scope: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit: Option<usize>,
+    },
+    UpsertDiary {
+        scope: String,
+        diary_date: String,
+        mood: String,
+        title: String,
+        content: String,
+        #[serde(default)]
+        highlights: Vec<String>,
+    },
+    DeleteDiary {
+        id: i64,
+    },
+    ListLorebook {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        scope: Option<String>,
+    },
+    UpsertLorebookEntry {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<i64>,
+        scope: String,
+        title: String,
+        keywords: Vec<String>,
+        content: String,
+        priority: i64,
+        enabled: bool,
+    },
+    DeleteLorebookEntry {
+        id: i64,
+    },
+    ListForesights {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        scope: Option<String>,
+        #[serde(default)]
+        include_closed: bool,
+    },
+    UpsertForesight {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<i64>,
+        scope: String,
+        content: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        due_at: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expires_at: Option<f64>,
+    },
+    SetForesightStatus {
+        id: i64,
+        status: String,
+    },
+    DeleteForesight {
+        id: i64,
+    },
+    TriggerConsolidationNow {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        scope: Option<String>,
+    },
+    ExportMemoryMarkdown {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        scope: Option<String>,
     },
     ClearMemory,
     RunDoctor,
@@ -102,7 +294,7 @@ pub enum PanelCommand {
 }
 
 /// Envelope for commands sent from `meapet-panel` to `meapet-pet-window`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PanelToPet {
     pub id: u64,
     pub sent_unix_nanos: u64,
@@ -122,7 +314,7 @@ impl PanelToPet {
 }
 
 /// Replies and asynchronous push notifications sent from `meapet-pet-window` / `meapet-desktop` to `meapet-panel`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
 pub enum PetToPanel {
     Pong {
@@ -170,7 +362,7 @@ impl PetToPanel {
 }
 
 /// Union wrapper for generic NDJSON logging/testing of either direction.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum IpcMessage {
     PanelToPet(PanelToPet),
@@ -315,6 +507,7 @@ mod tests {
                     text: chinese.to_string(),
                     motion_group: Some("Idle".to_string()),
                     motion_index: Some(0),
+                    attachments: Vec::new(),
                 },
             ),
             PanelToPet::new(
@@ -354,6 +547,7 @@ mod tests {
             last_expression: Some("001".to_string()),
             last_chat_text: Some("你好，Mea！测试中文输入法".to_string()),
             chat_count: 3,
+            ..PetSnapshot::default()
         };
         let replies = vec![
             PetToPanel::Pong {
@@ -391,6 +585,7 @@ mod tests {
                 text: "a".repeat(MAX_IPC_FRAME_BYTES + 128),
                 motion_group: None,
                 motion_index: None,
+                attachments: Vec::new(),
             },
         );
         assert!(matches!(

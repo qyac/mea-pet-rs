@@ -17,6 +17,7 @@ meapet-layer-shell = { path = "../../crates/meapet-layer-shell" }
 meapet-memory = { path = "../../crates/meapet-memory" }
 meapet-pet-window = { path = "../../crates/meapet-pet-window" }
 meapet-protocol = { path = "../../crates/meapet-protocol" }
+meapet-vision = { path = "../../crates/meapet-vision" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time"] }
@@ -26,6 +27,7 @@ windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
     "Win32_System_LibraryLoader",
+    "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }

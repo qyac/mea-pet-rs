@@ -6,15 +6,26 @@
 //!
 //! Strictly UI-free: zero `winit`, `tauri`, graphics, or WebView dependencies.
 
+pub mod gsv;
 pub mod mimo;
 pub mod router;
 pub mod sherpa;
+pub mod translation;
 pub mod vits_subprocess;
+pub mod voice_packs;
 
 use serde::{Deserialize, Serialize};
 
+pub use gsv::{
+    gsv_language_label, probe_gsv, resolve_reference_audio, GptSovitsBackend, GsvAudioOutput,
+    GsvConfig, GsvReferenceAudio, GsvStatus, GSV_INFER_SEED,
+};
 pub use mimo::{MimoStatus, MimoSynthResult, MimoTtsClient, MimoTtsConfig};
 pub use router::{non_empty_path, RoutedAudio, TtsDoctorReport, TtsEngineKind, TtsRouter, TtsRouterConfig};
+pub use translation::{
+    voice_text_language_relation, LanguageRelation, TranslationRouterConfig, TranslationService,
+};
+pub use voice_packs::{inspect_voice_pack_dir, scan_voice_packs, VoicePackInfo};
 
 /// Synthesized mono/multi-channel floating-point audio output ready for `meapet-audio`.
 #[derive(Clone, Debug)]

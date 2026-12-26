@@ -74,7 +74,7 @@ impl fmt::Display for DirectError {
 impl std::error::Error for DirectError {}
 
 /// Validated Direct LLM connection configuration.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct DirectClientConfig {
     pub protocol: DirectProtocol,
     pub base_url: String,
@@ -83,6 +83,20 @@ pub struct DirectClientConfig {
     pub verify_tls: bool,
     pub ca_file: String,
     pub extra_headers: BTreeMap<String, String>,
+}
+
+impl fmt::Debug for DirectClientConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DirectClientConfig")
+            .field("protocol", &self.protocol)
+            .field("base_url", &self.base_url)
+            .field("api_key", &if self.api_key.is_empty() { "" } else { "***" })
+            .field("timeout_seconds", &self.timeout_seconds)
+            .field("verify_tls", &self.verify_tls)
+            .field("ca_file", &self.ca_file)
+            .field("extra_headers_count", &self.extra_headers.len())
+            .finish()
+    }
 }
 
 impl DirectClientConfig {

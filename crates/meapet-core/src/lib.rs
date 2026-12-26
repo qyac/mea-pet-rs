@@ -7,43 +7,75 @@
 
 pub mod doctor;
 pub mod events;
+pub mod interaction;
+pub mod memory_worker;
+pub mod updater;
 
 use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use meapet_agent::{AgentChatSubmit, AgentConnectionState, AgentLinkClient, AgentLinkConfig, AgentTurnEvent};
-use meapet_audio::{probe_audio_output, AudioPlayer};
-use meapet_config::{generate_hex_id, ConfigV2};
+use base64::engine::general_purpose::STANDARD as BASE64_STD;
+use base64::Engine as _;
+use meapet_agent::{
+    AgentBackend, AgentChatSubmit, AgentConnectionState, AgentLinkClient, AgentLinkConfig,
+    AgentTurnEvent, HermesClient, HermesConfig, OpenClawClient, OpenClawConfig,
+};
+use meapet_audio::{probe_audio_output, AudioPlayer, EchoGate};
+use meapet_config::{
+    builtin_provider_presets, generate_hex_id, ConfigV2, ACQUISITION_CHANNELS, PAID_CHANNEL_NOTICE,
+};
 use meapet_conversation::{
     build_output_protocol_prompt, GenerationGuard, MeaPetOutputStreamParser, PresentationAction,
     PresentationInput, TurnPresentation, TurnToken,
 };
 use meapet_direct::{
-    CanonicalChatRequest, CanonicalMessage, DirectClient, DirectClientConfig, DirectProtocol,
-    DirectStreamEvent,
+    CanonicalChatRequest, CanonicalMessage, ContentPart, DirectClient, DirectClientConfig,
+    DirectProtocol, DirectStreamEvent, MessageContent,
 };
 use meapet_mcp::{CompanionMcpServer, McpServerConfig};
-use meapet_memory::{MemoryStore, SUMMARIZED_CHAT_RETENTION_DAYS};
-use meapet_protocol::{
-    builtin_tool_definitions, make_pong, CapabilityRegistry, CompanionState, ConversationKey,
-    ErrorCategory, FrontendCapabilities, PanelCommand, PanelToPet, PetSnapshot, PetToPanel,
-    ReplySegment, SystemTimelineEntry, ToolErrorCode, ToolExecutionError, TurnStatus,
-    TurnTranscript,
+use meapet_memory::{
+    MemoryCreateInput, MemoryListFilter, MemoryScope, MemoryStore, MemoryUpdatePatch,
+    RetrievalOptions, CORE_PROFILE_SLOT_KEYS, SCOPE_OWNER, SUMMARIZED_CHAT_RETENTION_DAYS,
 };
-use meapet_tts::{non_empty_path, MimoTtsConfig, TtsEngineKind, TtsRouter, TtsRouterConfig};
+use meapet_onebot::{
+    validate_onebot_config, ConversationTarget, OneBotDoctorStatus, OneBotService,
+};
+use meapet_protocol::{
+    builtin_tool_definitions, make_pong, CapabilityRegistry, ChatAttachment, CompanionState,
+    ConversationKey, ErrorCategory, FileAttachmentMeta, FrontendCapabilities, PanelCommand,
+    PanelToPet, PetSnapshot, PetToPanel, ReplySegment, SystemTimelineEntry, ToolErrorCode,
+    ToolExecutionError, TurnStatus, TurnTranscript,
+};
+use meapet_tts::{
+    non_empty_path, scan_voice_packs, GsvConfig, GsvReferenceAudio, MimoTtsConfig,
+    TranslationRouterConfig, TtsEngineKind, TtsRouter, TtsRouterConfig, VoicePackInfo,
+};
+use meapet_vision::{
+    build_watch_prompt, compute_next_watch_delay_ms, enumerate_visible_windows,
+    relay_observe_image, resolve_vision_route, CaptureRegion, CaptureScope, VisionCaptureResult,
+    VisionMode, VisionService, WatcherStatus,
+};
+use meapet_voice::{
+    build_asr_backend, hotkey_is_safe, probe_voice_doctor, GlobalPushToTalk, KwsEvent,
+    LiveKwsListener, LiveVoiceSession, PttEvent, VoicePipelineEvent,
+};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use tokio::sync::{broadcast, mpsc};
+use tokio_util::sync::CancellationToken;
 
 pub use doctor::{BackendDoctorStatus, ConfigDoctorReport, DoctorReport, McpDoctorStatus};
 pub use events::RuntimeEvent;
+pub use interaction::{BodyZone, InteractionOutcome, PetInteractionEngine};
+pub use updater::{check_for_updates, UpdateCheckResult};
 
 const PROACTIVE_QUEUE_CAP: usize = 16;
 
 /// Startup options for [`AppRuntime`].
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Default)]
 pub struct RuntimeOptions {
     pub config_path: Option<PathBuf>,
     pub memory_db_path: Option<PathBuf>,
@@ -51,6 +83,7 @@ pub struct RuntimeOptions {
     pub supported_moods: Vec<String>,
     pub supported_motions: Vec<String>,
     pub enable_audio_output: bool,
+    pub vision_service: Option<Arc<VisionService>>,
 }
 
 impl RuntimeOptions {
@@ -62,6 +95,7 @@ impl RuntimeOptions {
             supported_moods: default_moods(),
             supported_motions: vec!["Idle:0".to_string(), "Angry:0".to_string()],
             enable_audio_output: false,
+            vision_service: None,
         }
     }
 }
@@ -90,7 +124,8 @@ fn unix_now_f64() -> f64 {
         .unwrap_or(0.0)
 }
 
-/// Core headless application runtime owning configuration, memory, backends, TTS/audio, and events.
+/// Core headless application runtime owning configuration, memory, backends, TTS/audio,
+/// Phase 2 vision/voice/OneBot services, and events.
 pub struct AppRuntime {
     config_path: Option<PathBuf>,
     migrated_config_backup: Option<PathBuf>,
@@ -100,9 +135,29 @@ pub struct AppRuntime {
     generation: Arc<GenerationGuard>,
     tts: RwLock<Arc<TtsRouter>>,
     audio: Mutex<Option<Arc<AudioPlayer>>>,
-    agent_client: Mutex<Option<Arc<AgentLinkClient>>>,
+    echo_gate: EchoGate,
+    vision: Arc<VisionService>,
+    agent_backend: Mutex<Option<AgentBackend>>,
+    agent_last_error: Mutex<Option<String>>,
     mcp_server: Mutex<Option<CompanionMcpServer>>,
     mcp_last_error: Mutex<Option<String>>,
+    onebot: Mutex<Option<Arc<OneBotService>>>,
+    onebot_last_error: Mutex<Option<String>>,
+    onebot_poller_cancel: Mutex<Option<CancellationToken>>,
+    active_onebot_turn_id: Mutex<Option<String>>,
+    interaction_engine: PetInteractionEngine,
+    voice_session: Mutex<Option<LiveVoiceSession>>,
+    voice_state: Mutex<String>,
+    ptt_hotkey: Mutex<Option<GlobalPushToTalk>>,
+    ptt_last_error: Mutex<Option<String>>,
+    ptt_active_session: AtomicBool,
+    kws_listener: Mutex<Option<LiveKwsListener>>,
+    kws_last_error: Mutex<Option<String>>,
+    watcher_cancel: Mutex<Option<CancellationToken>>,
+    consolidation_cancel: Mutex<Option<CancellationToken>>,
+    consolidation_running: Arc<AtomicBool>,
+    standby: AtomicBool,
+    last_interaction_at: Mutex<Instant>,
     event_tx: broadcast::Sender<RuntimeEvent>,
     capabilities: RwLock<FrontendCapabilities>,
     companion_state: RwLock<CompanionState>,
@@ -134,8 +189,12 @@ impl AppRuntime {
         let _ = memory.lifecycle_maintenance(SUMMARIZED_CHAT_RETENTION_DAYS);
 
         let tts_router = Arc::new(build_tts_router(&config));
+        let hangover_ms = config
+            .voice_input
+            .echo_gate_tail_ms
+            .max(config.audio.echo_gate_tail_ms);
         let audio_player = if opts.enable_audio_output {
-            match AudioPlayer::with_hangover_ms(config.audio.echo_gate_tail_ms) {
+            match AudioPlayer::with_hangover_ms(hangover_ms) {
                 Ok(player) => {
                     player.set_volume_percent(config.audio.tts_volume_percent);
                     Some(Arc::new(player))
@@ -145,6 +204,13 @@ impl AppRuntime {
         } else {
             None
         };
+        let echo_gate = audio_player
+            .as_ref()
+            .map(|p| p.echo_gate())
+            .unwrap_or_else(|| EchoGate::new(hangover_ms));
+        let vision = opts
+            .vision_service
+            .unwrap_or_else(|| Arc::new(VisionService::headless_default()));
 
         let renderer = if opts.renderer_name.trim().is_empty() {
             if config.live2d.enabled {
@@ -194,9 +260,29 @@ impl AppRuntime {
             generation: Arc::new(GenerationGuard::new()),
             tts: RwLock::new(tts_router),
             audio: Mutex::new(audio_player),
-            agent_client: Mutex::new(None),
+            echo_gate,
+            vision,
+            agent_backend: Mutex::new(None),
+            agent_last_error: Mutex::new(None),
             mcp_server: Mutex::new(None),
             mcp_last_error: Mutex::new(None),
+            onebot: Mutex::new(None),
+            onebot_last_error: Mutex::new(None),
+            onebot_poller_cancel: Mutex::new(None),
+            active_onebot_turn_id: Mutex::new(None),
+            interaction_engine: PetInteractionEngine::new(),
+            voice_session: Mutex::new(None),
+            voice_state: Mutex::new("idle".to_string()),
+            ptt_hotkey: Mutex::new(None),
+            ptt_last_error: Mutex::new(None),
+            ptt_active_session: AtomicBool::new(false),
+            kws_listener: Mutex::new(None),
+            kws_last_error: Mutex::new(None),
+            watcher_cancel: Mutex::new(None),
+            consolidation_cancel: Mutex::new(None),
+            consolidation_running: Arc::new(AtomicBool::new(false)),
+            standby: AtomicBool::new(false),
+            last_interaction_at: Mutex::new(Instant::now()),
             event_tx,
             capabilities: RwLock::new(caps),
             companion_state: RwLock::new(companion_state),
@@ -222,6 +308,17 @@ impl AppRuntime {
 
     pub fn registry(&self) -> &Arc<CapabilityRegistry> {
         &self.registry
+    }
+
+    pub fn echo_gate(&self) -> EchoGate {
+        self.echo_gate.clone()
+    }
+
+    pub fn onebot_service(&self) -> Option<Arc<OneBotService>> {
+        self.onebot
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     pub fn config_snapshot(&self) -> ConfigV2 {
@@ -283,11 +380,7 @@ impl AppRuntime {
                         })),
                         "meapet_express" => runtime.handle_tool_express(&inv.arguments),
                         "meapet_say" => runtime.handle_tool_say(&inv.arguments),
-                        "meapet_capture_screen" => Ok(json!({
-                            "status": "consent_required",
-                            "available": false,
-                            "safe_message": "屏幕截图需本机隐私确认，Phase 1 默认关闭且不落盘。",
-                        })),
+                        "meapet_capture_screen" => runtime.handle_tool_capture_screen(&inv.request_id, &inv.arguments),
                         _ => Err(ToolExecutionError::new(
                             ToolErrorCode::ToolUnavailable,
                             "未知工具。",
@@ -298,6 +391,46 @@ impl AppRuntime {
             )?;
         }
         Ok(())
+    }
+
+    fn handle_tool_capture_screen(
+        &self,
+        request_id: &str,
+        args: &serde_json::Map<String, Value>,
+    ) -> Result<Value, ToolExecutionError> {
+        let scope_str = args
+            .get("scope")
+            .and_then(Value::as_str)
+            .unwrap_or("full_screen");
+        let region = args.get("region").and_then(|v| {
+            if v.is_null() {
+                None
+            } else {
+                serde_json::from_value::<CaptureRegion>(v.clone()).ok()
+            }
+        });
+        let application = args
+            .get("application")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let scope = CaptureScope::from_args(scope_str, region, application).map_err(|msg| {
+            ToolExecutionError::new(ToolErrorCode::InvalidArguments, msg, false)
+        })?;
+        let cfg = self.config_snapshot();
+        match self.vision.request_capture_blocking(
+            &cfg.vision,
+            &cfg.llm,
+            request_id.to_string(),
+            scope,
+            "meapet_capture_screen".to_string(),
+        ) {
+            Ok(result) => Ok(VisionService::to_tool_result_json(result)),
+            Err(err) => Err(ToolExecutionError::new(
+                ToolErrorCode::ExecutionFailed,
+                err,
+                true,
+            )),
+        }
     }
 
     fn handle_tool_express(
@@ -472,17 +605,23 @@ impl AppRuntime {
         }
     }
 
-    /// Rebuilds the active backend (Agent Link v1 or Direct) and Companion MCP server.
+    /// Rebuilds the active backend (Agent Link v1 / Hermes / OpenClaw or Direct),
+    /// Companion MCP server, and OneBot v11 channel + Hub.
     async fn rebuild_backends(self: &Arc<Self>) {
-        // Shut down existing Agent Link & MCP server first
+        // Shut down existing Agent, MCP server, and OneBot service first
         if let Some(old_agent) = self
-            .agent_client
+            .agent_backend
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .take()
         {
             old_agent.shutdown();
         }
+        *self
+            .agent_last_error
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+
         if let Some(old_mcp) = self
             .mcp_server
             .lock()
@@ -493,6 +632,66 @@ impl AppRuntime {
         }
         *self
             .mcp_last_error
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+
+        if let Some(old_cancel) = self
+            .onebot_poller_cancel
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            old_cancel.cancel();
+        }
+        if let Some(old_watch) = self
+            .watcher_cancel
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            old_watch.cancel();
+        }
+        if let Some(old_cons) = self
+            .consolidation_cancel
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            old_cons.cancel();
+        }
+        // Always unregister previous global PTT hotkey & KWS listener before applying updated config.
+        let _ = self
+            .ptt_hotkey
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        *self
+            .ptt_last_error
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+        self.ptt_active_session.store(false, Ordering::Release);
+        if let Some(mut old_kws) = self
+            .kws_listener
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            old_kws.stop();
+        }
+        *self
+            .kws_last_error
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+        if let Some(old_ob) = self
+            .onebot
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            old_ob.shutdown();
+        }
+        *self
+            .onebot_last_error
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = None;
 
@@ -508,30 +707,93 @@ impl AppRuntime {
             caps.tts_enabled = new_tts.is_enabled();
             caps.tts_languages = new_tts.supported_languages();
         }
+        let hangover_ms = cfg
+            .voice_input
+            .echo_gate_tail_ms
+            .max(cfg.audio.echo_gate_tail_ms);
+        self.echo_gate.set_hangover_ms(hangover_ms);
         if let Some(ref player) = *self.audio.lock().unwrap_or_else(|e| e.into_inner()) {
             player.set_volume_percent(cfg.audio.tts_volume_percent);
-            player.echo_gate().set_hangover_ms(cfg.audio.echo_gate_tail_ms);
+            player.echo_gate().set_hangover_ms(hangover_ms);
         }
 
-        // Start Agent Link v1 when mode == "agent" && kind == "agent_link"
+        // Start active Agent backend when mode == "agent" (`agent_link` | `hermes` | `openclaw`)
         let is_agent_link =
             cfg.llm.mode == "agent" && cfg.llm.agent.kind.eq_ignore_ascii_case("agent_link");
-        if is_agent_link {
-            let al_cfg = AgentLinkConfig {
-                base_url: cfg.llm.agent.base_url.clone(),
-                auth_token: cfg.llm.agent.resolved_auth_token(),
-                device_id: cfg.llm.agent.device_id.clone(),
-                session_id: cfg.llm.agent.session_id.clone(),
-                client_version: env!("CARGO_PKG_VERSION").to_string(),
-                allow_insecure_ws: cfg.llm.agent.allow_insecure_ws,
-                verify_tls: cfg.llm.agent.tls.verify,
-                ca_file: cfg.llm.agent.tls.ca_file.clone(),
-                timeout_seconds: cfg.llm.agent.timeout_seconds,
-                extensions: cfg.llm.agent.extensions.clone(),
+        if cfg.llm.mode == "agent" {
+            let kind_lower = cfg.llm.agent.kind.trim().to_ascii_lowercase();
+            let started: Result<AgentBackend, String> = match kind_lower.as_str() {
+                "agent_link" => AgentLinkClient::start(
+                    AgentLinkConfig {
+                        base_url: cfg.llm.agent.base_url.clone(),
+                        auth_token: cfg.llm.agent.resolved_auth_token(),
+                        device_id: cfg.llm.agent.device_id.clone(),
+                        session_id: cfg.llm.agent.session_id.clone(),
+                        client_version: env!("CARGO_PKG_VERSION").to_string(),
+                        allow_insecure_ws: cfg.llm.agent.allow_insecure_ws,
+                        verify_tls: cfg.llm.agent.tls.verify,
+                        ca_file: cfg.llm.agent.tls.ca_file.clone(),
+                        timeout_seconds: cfg.llm.agent.timeout_seconds,
+                        extensions: cfg.llm.agent.extensions.clone(),
+                    },
+                    Arc::clone(&self.registry),
+                )
+                .map(|c| AgentBackend::AgentLink(Arc::new(c))),
+                "hermes" => HermesClient::start(HermesConfig {
+                    base_url: cfg.llm.agent.base_url.clone(),
+                    auth_token: cfg.llm.agent.resolved_auth_token(),
+                    model: cfg.llm.agent.model.clone(),
+                    session_id: cfg.llm.agent.session_id.clone(),
+                    remote_session_id: cfg.llm.agent.remote_session_id.clone(),
+                    history_turns: cfg.llm.agent.history_turns,
+                    timeout_seconds: cfg.llm.agent.timeout_seconds,
+                    allow_insecure_ws: cfg.llm.agent.allow_insecure_ws,
+                    verify_tls: cfg.llm.agent.tls.verify,
+                    ca_file: cfg.llm.agent.tls.ca_file.clone(),
+                })
+                .map(|c| AgentBackend::Hermes(Arc::new(c))),
+                "openclaw" => {
+                    let resolved_identity_path = if !cfg.llm.agent.identity_path.trim().is_empty() {
+                        cfg.llm.agent.identity_path.clone()
+                    } else if let Some(ref cfg_path) = self.config_path {
+                        cfg_path
+                            .parent()
+                            .unwrap_or_else(|| Path::new("."))
+                            .join("openclaw_device_identity.json")
+                            .to_string_lossy()
+                            .into_owned()
+                    } else {
+                        String::new()
+                    };
+                    OpenClawClient::start(OpenClawConfig {
+                        base_url: cfg.llm.agent.base_url.clone(),
+                        auth_token: cfg.llm.agent.resolved_auth_token(),
+                        session_key: cfg.llm.agent.session_key.clone(),
+                        session_id: cfg.llm.agent.session_id.clone(),
+                        identity_path: resolved_identity_path,
+                        client_version: env!("CARGO_PKG_VERSION").to_string(),
+                        timeout_seconds: cfg.llm.agent.timeout_seconds,
+                        allow_insecure_ws: cfg.llm.agent.allow_insecure_ws,
+                        verify_tls: cfg.llm.agent.tls.verify,
+                        ca_file: cfg.llm.agent.tls.ca_file.clone(),
+                    })
+                    .map(|c| AgentBackend::OpenClaw(Arc::new(c)))
+                }
+                other => Err(format!("不支持的 Agent 类型: {other}")),
             };
-            if let Ok(client) = AgentLinkClient::start(al_cfg, Arc::clone(&self.registry)) {
-                *self.agent_client.lock().unwrap_or_else(|e| e.into_inner()) =
-                    Some(Arc::new(client));
+            match started {
+                Ok(backend) => {
+                    *self
+                        .agent_backend
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner()) = Some(backend);
+                }
+                Err(err) => {
+                    *self
+                        .agent_last_error
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner()) = Some(err);
+                }
             }
         }
 
@@ -569,6 +831,858 @@ impl AppRuntime {
                 }
             }
         }
+
+        // Start OneBot v11 channel + Hub when enabled (errors are isolated and never crash core)
+        if cfg.onebot.enabled {
+            match OneBotService::start(cfg.onebot.clone()).await {
+                Ok(service) => {
+                    *self.onebot.lock().unwrap_or_else(|e| e.into_inner()) =
+                        Some(Arc::clone(&service));
+                    let poller_cancel = CancellationToken::new();
+                    *self
+                        .onebot_poller_cancel
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner()) = Some(poller_cancel.clone());
+                    let rt_weak = Arc::downgrade(self);
+                    tokio::spawn(async move {
+                        loop {
+                            tokio::select! {
+                                _ = poller_cancel.cancelled() => break,
+                                _ = tokio::time::sleep(Duration::from_millis(200)) => {}
+                            }
+                            let Some(rt) = rt_weak.upgrade() else {
+                                break;
+                            };
+                            if rt.busy.load(Ordering::Acquire) {
+                                continue;
+                            }
+                            if let Some(turn) = service.take_ready_turn() {
+                                *rt.active_onebot_turn_id
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner()) =
+                                    Some(turn.turn_id.clone());
+                                let cfg_snap = rt.config_snapshot();
+                                let scope = match turn.target {
+                                    ConversationTarget::Group { group_id } => {
+                                        MemoryScope::OneBotGroup(group_id.to_string())
+                                    }
+                                    ConversationTarget::Private { user_id } => {
+                                        MemoryScope::for_onebot(
+                                            false,
+                                            None,
+                                            &user_id.to_string(),
+                                            &cfg_snap.memory.owner_onebot_user_ids,
+                                        )
+                                    }
+                                };
+                                if rt
+                                    .submit_chat_with_onebot(
+                                        turn.prompt,
+                                        "onebot",
+                                        Some(turn.turn_id.clone()),
+                                        scope,
+                                    )
+                                    .is_err()
+                                {
+                                    {
+                                        let mut guard = rt
+                                            .active_onebot_turn_id
+                                            .lock()
+                                            .unwrap_or_else(|e| e.into_inner());
+                                        if guard.as_deref() == Some(turn.turn_id.as_str()) {
+                                            *guard = None;
+                                        }
+                                    }
+                                    service.fail_turn(&turn.turn_id, None).await;
+                                }
+                            }
+                        }
+                    });
+                }
+                Err(reason) => {
+                    *self
+                        .onebot_last_error
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner()) = Some(reason);
+                }
+            }
+        }
+
+        // Start optional background proactive screen Watcher (strictly OFF by default!)
+        if cfg.watcher.enabled {
+            let watch_cancel = CancellationToken::new();
+            *self
+                .watcher_cancel
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = Some(watch_cancel.clone());
+            let rt_weak = Arc::downgrade(self);
+            tokio::spawn(async move {
+                let mut tick: u64 = 1;
+                loop {
+                    let delay_ms = {
+                        let Some(rt) = rt_weak.upgrade() else {
+                            break;
+                        };
+                        let wcfg = rt.config_snapshot().watcher;
+                        if !wcfg.enabled {
+                            break;
+                        }
+                        compute_next_watch_delay_ms(&wcfg, tick)
+                    };
+                    tick = tick.wrapping_add(1);
+                    tokio::select! {
+                        _ = watch_cancel.cancelled() => break,
+                        _ = tokio::time::sleep(Duration::from_millis(delay_ms)) => {}
+                    }
+                    let Some(rt) = rt_weak.upgrade() else {
+                        break;
+                    };
+                    let wcfg = rt.config_snapshot().watcher;
+                    if !wcfg.enabled || rt.standby.load(Ordering::Acquire) {
+                        continue;
+                    }
+                    if wcfg.idle_only && rt.busy.load(Ordering::Acquire) {
+                        continue;
+                    }
+                    let _ = rt.trigger_watch_now(None, None).await;
+                }
+            });
+        }
+
+        // Start background Sleep-time Consolidation scheduler (Direct mode + memory enabled only)
+        if cfg.llm.mode == "direct"
+            && cfg.memory.enabled
+            && cfg.memory.sleep_consolidation.enabled
+        {
+            let cons_cancel = CancellationToken::new();
+            *self
+                .consolidation_cancel
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = Some(cons_cancel.clone());
+            let rt_weak = Arc::downgrade(self);
+            tokio::spawn(async move {
+                loop {
+                    tokio::select! {
+                        _ = cons_cancel.cancelled() => break,
+                        _ = tokio::time::sleep(Duration::from_secs(60)) => {}
+                    }
+                    let Some(rt) = rt_weak.upgrade() else {
+                        break;
+                    };
+                    let cfg_now = rt.config_snapshot();
+                    let reports = memory_worker::run_sleep_consolidation_tick(
+                        &rt.memory,
+                        &cfg_now,
+                        &rt.busy,
+                        &rt.consolidation_running,
+                        cons_cancel.clone(),
+                    )
+                    .await;
+                    for rep in reports {
+                        rt.emit(RuntimeEvent::MemoryConsolidated {
+                            scope: rep.scope,
+                            memories_added: rep.memories_added,
+                            memories_superseded: rep.memories_superseded,
+                            profile_updated: rep.profile_updated,
+                            diary_updated: rep.diary_updated,
+                            foresights_changed: rep.foresights_changed,
+                        });
+                    }
+                }
+            });
+        }
+
+        // Sync global Push-to-Talk hotkey (strictly gated on `voice_input.enabled`).
+        if !cfg.voice_input.enabled {
+            if let Some(mut vs) = self
+                .voice_session
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take()
+            {
+                vs.stop();
+                *self.voice_state.lock().unwrap_or_else(|e| e.into_inner()) = "idle".to_string();
+            }
+        } else {
+            let hotkey = cfg.voice_input.ptt_hotkey.trim().to_string();
+            if !hotkey.is_empty() {
+                if !hotkey_is_safe(&hotkey) {
+                    *self
+                        .ptt_last_error
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner()) = Some(format!(
+                        "全局 PTT 热键 '{hotkey}' 缺少修饰键或无法解析，已拒绝注册。"
+                    ));
+                } else {
+                    let rt_weak = Arc::downgrade(self);
+                    let handle = tokio::runtime::Handle::current();
+                    match GlobalPushToTalk::start(&hotkey, move |ev| {
+                        let Some(rt) = rt_weak.upgrade() else {
+                            return;
+                        };
+                        match ev {
+                            PttEvent::Pressed => {
+                                // Only start a PTT-owned capture if no voice session is already active.
+                                let already_running = rt
+                                    .voice_session
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .is_some();
+                                if already_running {
+                                    return;
+                                }
+                                match rt.start_voice_input_internal(true, &handle) {
+                                    Ok(_) => {
+                                        rt.ptt_active_session.store(true, Ordering::Release);
+                                    }
+                                    Err(err) => {
+                                        rt.emit(RuntimeEvent::VoiceStateChanged {
+                                            state: "error".to_string(),
+                                            detail: err,
+                                            transcript: None,
+                                        });
+                                    }
+                                }
+                            }
+                            PttEvent::Released => {
+                                if rt.ptt_active_session.swap(false, Ordering::AcqRel) {
+                                    let _ = rt.toggle_voice_input("stop", &handle);
+                                }
+                            }
+                        }
+                    }) {
+                        Ok(ptt) => {
+                            *self.ptt_hotkey.lock().unwrap_or_else(|e| e.into_inner()) = Some(ptt);
+                        }
+                        Err(reason) => {
+                            *self
+                                .ptt_last_error
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner()) = Some(reason);
+                        }
+                    }
+                }
+            }
+
+            // Dual privacy gate: KWS always-on wake-word listener ONLY starts when BOTH
+            // `voice_input.enabled` AND `voice_input.wake_word.enabled` are explicitly true.
+            if cfg.voice_input.wake_word.enabled {
+                let sherpa_lib = non_empty_path(&cfg.voice_input.sherpa_library_path)
+                    .or_else(|| non_empty_path(&cfg.tts.sherpa_library_path));
+                let rt_weak = Arc::downgrade(self);
+                let handle = tokio::runtime::Handle::current();
+                match LiveKwsListener::start(
+                    &cfg.voice_input,
+                    sherpa_lib.as_deref(),
+                    Some(self.echo_gate.clone()),
+                    move |ev| {
+                        let Some(rt) = rt_weak.upgrade() else {
+                            return;
+                        };
+                        match ev {
+                            KwsEvent::Detected { keyword } => {
+                                rt.emit(RuntimeEvent::VoiceStateChanged {
+                                    state: rt.voice_state_snapshot(),
+                                    detail: format!("听到唤醒词「{keyword}」"),
+                                    transcript: None,
+                                });
+                                let already_running = rt
+                                    .voice_session
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .is_some();
+                                if !already_running {
+                                    if let Err(err) = rt.start_voice_input_internal(false, &handle)
+                                    {
+                                        rt.emit(RuntimeEvent::VoiceStateChanged {
+                                            state: "error".to_string(),
+                                            detail: err,
+                                            transcript: None,
+                                        });
+                                    }
+                                }
+                            }
+                            KwsEvent::Error { safe_message } => {
+                                *rt.kws_last_error.lock().unwrap_or_else(|e| e.into_inner()) =
+                                    Some(safe_message.clone());
+                                rt.emit(RuntimeEvent::VoiceStateChanged {
+                                    state: "error".to_string(),
+                                    detail: safe_message,
+                                    transcript: None,
+                                });
+                            }
+                        }
+                    },
+                ) {
+                    Ok(listener) => {
+                        *self.kws_listener.lock().unwrap_or_else(|e| e.into_inner()) =
+                            Some(listener);
+                    }
+                    Err(reason) => {
+                        *self
+                            .kws_last_error
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner()) = Some(reason);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Returns whether the background KWS wake-word listener is currently running.
+    pub fn kws_is_active(&self) -> bool {
+        self.kws_listener
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some()
+    }
+
+    /// Returns the last non-fatal KWS startup or runtime error.
+    pub fn kws_last_error(&self) -> Option<String> {
+        self.kws_last_error
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Returns whether a global Push-to-Talk hotkey is currently registered and armed.
+    pub fn ptt_is_armed(&self) -> bool {
+        self.ptt_hotkey
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .is_some_and(GlobalPushToTalk::is_armed)
+    }
+
+    /// Returns the last non-fatal PTT registration error (e.g., unsafe hotkey or conflict).
+    pub fn ptt_last_error(&self) -> Option<String> {
+        self.ptt_last_error
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Updates standby mode state (skips proactive watching when true).
+    pub fn set_standby(&self, enabled: bool) {
+        self.standby.store(enabled, Ordering::Release);
+    }
+
+    /// Returns current voice input pipeline state (`"idle"` / `"listening"` / `"processing"`).
+    pub fn voice_state_snapshot(&self) -> String {
+        self.voice_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Executes a Phase 3A body-zone pet interaction (`upper` / `lower_left` / `lower_right`).
+    pub fn trigger_pet_interaction(self: &Arc<Self>, zone_str: &str) -> Option<InteractionOutcome> {
+        let cfg = self.config_snapshot();
+        let base_dir = self
+            .config_path
+            .as_deref()
+            .and_then(Path::parent)
+            .filter(|p| !p.as_os_str().is_empty());
+        let zone = BodyZone::parse(zone_str);
+        let outcome = self.interaction_engine.trigger(
+            zone,
+            &cfg.click_feedback,
+            base_dir,
+            cfg.bubble_duration_ms.interaction,
+        )?;
+
+        *self
+            .last_interaction_at
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Instant::now();
+
+        let has_audio = if let Some(ref wav) = outcome.wav_bytes {
+            let player = self
+                .audio
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            if let Some(p) = player {
+                p.set_volume_percent(cfg.audio.sfx_volume_percent);
+                p.play_wav_bytes(wav.clone()).is_ok()
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+
+        self.companion_state
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .current_mood = outcome.mood.clone();
+
+        self.emit(RuntimeEvent::PetInteraction {
+            zone: outcome.zone.dir_name().to_string(),
+            display_text: outcome.display_text.clone(),
+            mood: outcome.mood.clone(),
+        });
+        self.emit(RuntimeEvent::MoodChanged {
+            mood: outcome.mood.clone(),
+        });
+        self.emit(RuntimeEvent::MotionRequested {
+            group: outcome.motion_group.clone(),
+            index: outcome.motion_index,
+        });
+        self.emit(RuntimeEvent::BubbleFinalize {
+            turn_id: format!("interaction-{}", outcome.zone.dir_name()),
+            segment: ReplySegment::new(
+                outcome.display_text.clone(),
+                String::new(),
+                String::new(),
+                outcome.mood.clone(),
+                String::new(),
+                0,
+            ),
+            duration_ms: outcome.bubble_duration_ms,
+            has_audio,
+        });
+
+        if outcome.award_affection {
+            if let Ok(milestone) = self.memory.add_affection(1) {
+                let aff = self.memory.get_affection();
+                let tier = self.memory.get_affection_tier();
+                self.emit(RuntimeEvent::AffectionChanged {
+                    affection: aff,
+                    tier: tier.label.to_string(),
+                    milestone_line: milestone.map(String::from),
+                });
+            }
+        }
+
+        Some(outcome)
+    }
+
+    /// Processes a recognized voice transcript (used by live `cpal` pipeline and E2E tests).
+    pub fn handle_voice_transcript(
+        self: &Arc<Self>,
+        text: String,
+        auto_send: bool,
+    ) -> Option<String> {
+        let clean = text.trim().to_string();
+        if clean.is_empty() {
+            return None;
+        }
+        self.emit(RuntimeEvent::VoiceStateChanged {
+            state: self.voice_state_snapshot(),
+            detail: format!("语音识别结果：{clean}"),
+            transcript: Some(clean.clone()),
+        });
+        if auto_send {
+            self.submit_chat(clean, "voice").ok()
+        } else {
+            None
+        }
+    }
+
+    /// Starts, stops, or toggles the live `cpal` + `EchoGate` + VAD + ASR microphone session.
+    pub fn toggle_voice_input(
+        self: &Arc<Self>,
+        action: &str,
+        rt_handle: &tokio::runtime::Handle,
+    ) -> Result<String, String> {
+        let want_start = {
+            let guard = self
+                .voice_session
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let currently_active = guard.is_some();
+            match action.trim().to_ascii_lowercase().as_str() {
+                "start" => true,
+                "stop" => false,
+                _ => !currently_active,
+            }
+        };
+
+        if !want_start {
+            self.ptt_active_session.store(false, Ordering::Release);
+            let old = self
+                .voice_session
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take();
+            if let Some(mut sess) = old {
+                sess.stop();
+            }
+            *self.voice_state.lock().unwrap_or_else(|e| e.into_inner()) = "idle".to_string();
+            self.emit(RuntimeEvent::VoiceStateChanged {
+                state: "idle".to_string(),
+                detail: "语音输入已停止".to_string(),
+                transcript: None,
+            });
+            return Ok("idle".to_string());
+        }
+
+        self.start_voice_input_internal(false, rt_handle)
+    }
+
+    fn start_voice_input_internal(
+        self: &Arc<Self>,
+        force_manual_ptt: bool,
+        rt_handle: &tokio::runtime::Handle,
+    ) -> Result<String, String> {
+        let mut guard = self
+            .voice_session
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if guard.is_some() {
+            return Ok(self.voice_state_snapshot());
+        }
+
+        let cfg = self.config_snapshot();
+        if !cfg.voice_input.enabled {
+            return Err("语音输入当前处于关闭状态，请在配置向导中开启 voice_input.enabled。".to_string());
+        }
+        let sherpa_lib = non_empty_path(&cfg.voice_input.sherpa_library_path)
+            .or_else(|| non_empty_path(&cfg.tts.sherpa_library_path));
+        let asr = Arc::from(build_asr_backend(
+            sherpa_lib.as_deref(),
+            &cfg.voice_input.asr,
+            &cfg.voice_input.language,
+        )?);
+        let mut effective_voice_cfg = cfg.voice_input.clone();
+        if effective_voice_cfg.sherpa_library_path.trim().is_empty() {
+            if let Some(ref lib_p) = sherpa_lib {
+                effective_voice_cfg.sherpa_library_path = lib_p.to_string_lossy().into_owned();
+            }
+        }
+        let rt_weak = Arc::downgrade(self);
+        let handle = rt_handle.clone();
+        let session = LiveVoiceSession::start_with_mode(
+            &effective_voice_cfg,
+            force_manual_ptt,
+            Some(self.echo_gate.clone()),
+            asr,
+            move |ev| {
+                let Some(rt) = rt_weak.upgrade() else {
+                    return;
+                };
+                match ev {
+                    VoicePipelineEvent::StateChanged { state, detail } => {
+                        *rt.voice_state.lock().unwrap_or_else(|e| e.into_inner()) = state.clone();
+                        rt.emit(RuntimeEvent::VoiceStateChanged {
+                            state,
+                            detail,
+                            transcript: None,
+                        });
+                    }
+                    VoicePipelineEvent::TranscriptReady { text, auto_send } => {
+                        let _enter = handle.enter();
+                        let _ = rt.handle_voice_transcript(text, auto_send);
+                    }
+                    VoicePipelineEvent::Error { safe_message } => {
+                        *rt.voice_state.lock().unwrap_or_else(|e| e.into_inner()) =
+                            "idle".to_string();
+                        rt.emit(RuntimeEvent::VoiceStateChanged {
+                            state: "error".to_string(),
+                            detail: safe_message,
+                            transcript: None,
+                        });
+                    }
+                }
+            },
+        )?;
+        *guard = Some(session);
+        *self.voice_state.lock().unwrap_or_else(|e| e.into_inner()) = "listening".to_string();
+        Ok("listening".to_string())
+    }
+
+    /// Executes one privacy-gated screen observation (manual or scheduled Watcher).
+    pub async fn trigger_watch_now(
+        self: &Arc<Self>,
+        scope_override: Option<&str>,
+        application: Option<&str>,
+    ) -> Result<String, String> {
+        let cfg = self.config_snapshot();
+        let route = resolve_vision_route(&cfg.vision, &cfg.llm);
+        if route.mode == VisionMode::Disabled || !route.available {
+            return Err(format!("屏幕观察暂不可用：{}", route.reason));
+        }
+        let scope_name = scope_override
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(&cfg.vision.default_scope);
+        let scope = match scope_name.trim().to_ascii_lowercase().as_str() {
+            "application" => CaptureScope::Application {
+                application: application.unwrap_or("").trim().to_string(),
+            },
+            "region" => CaptureScope::Region {
+                region: CaptureRegion {
+                    x: 0,
+                    y: 0,
+                    width: 1280,
+                    height: 720,
+                },
+            },
+            _ => CaptureScope::FullScreen,
+        };
+
+        let req_id = format!("watch-{}", generate_hex_id(8));
+        self.emit(RuntimeEvent::StatusUpdate {
+            state: "watching".to_string(),
+            safe_text: "正在请求单次屏幕观察确认…".to_string(),
+        });
+
+        let capture = self
+            .vision
+            .request_capture(
+                &cfg.vision,
+                &cfg.llm,
+                req_id,
+                scope,
+                "主动看屏观察（仅本机内存处理，绝不落盘）".to_string(),
+            )
+            .await?;
+
+        let image = match capture {
+            VisionCaptureResult::Captured { image, .. } => image,
+            VisionCaptureResult::Denied { safe_message, .. } => {
+                self.emit(RuntimeEvent::StatusUpdate {
+                    state: "idle".to_string(),
+                    safe_text: safe_message.clone(),
+                });
+                return Err(safe_message);
+            }
+        };
+
+        let idle_mins = self
+            .last_interaction_at
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .elapsed()
+            .as_secs_f64()
+            / 60.0;
+
+        if route.mode == VisionMode::Relay {
+            let obs = relay_observe_image(
+                &cfg.vision,
+                &image,
+                "简明描述用户当前屏幕内容与活动",
+                CancellationToken::new(),
+            )
+            .await?;
+            let prompt = build_watch_prompt(&cfg.watcher, idle_mins, Some(&obs));
+            self.submit_chat_with_attachments(prompt, "watcher", Vec::new(), None)
+        } else {
+            let prompt = build_watch_prompt(&cfg.watcher, idle_mins, None);
+            let att = ChatAttachment {
+                file_name: "screen_watch.png".to_string(),
+                media_type: image.media_type.clone(),
+                base64_data: image.to_base64(),
+                sha256: None,
+            };
+            self.submit_chat_with_attachments(prompt, "watcher", vec![att], None)
+        }
+    }
+
+    /// Runs non-destructive connectivity or TTS audition probes for the setup wizard.
+    pub async fn test_connectivity(self: &Arc<Self>, target: &str) -> Value {
+        let cfg = self.config_snapshot();
+        match target.trim().to_ascii_lowercase().as_str() {
+            "direct" => {
+                let proto = match DirectProtocol::parse(&cfg.llm.direct.protocol) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        return json!({"ok": false, "target": "direct", "message": e.safe_message});
+                    }
+                };
+                let client_cfg = match DirectClientConfig::new(
+                    proto,
+                    &cfg.llm.direct.api_base,
+                    cfg.llm.direct.resolved_api_key(),
+                ) {
+                    Ok(c) => c,
+                    Err(e) => {
+                        return json!({"ok": false, "target": "direct", "message": e.safe_message});
+                    }
+                };
+                let probe_url = match proto {
+                    DirectProtocol::OllamaChat => client_cfg.endpoint("/api/tags"),
+                    DirectProtocol::AnthropicMessages => client_cfg.endpoint("/v1/models"),
+                    DirectProtocol::OpenaiChat | DirectProtocol::OpenaiResponses => {
+                        client_cfg.endpoint("/v1/models")
+                    }
+                };
+                let http = reqwest::Client::builder()
+                    .timeout(Duration::from_secs(8))
+                    .build()
+                    .unwrap_or_else(|_| reqwest::Client::new());
+                let mut req = http.get(&probe_url);
+                let key = cfg.llm.direct.resolved_api_key();
+                if !key.is_empty() {
+                    if proto == DirectProtocol::AnthropicMessages {
+                        req = req
+                            .header("x-api-key", key)
+                            .header("anthropic-version", "2023-06-01");
+                    } else {
+                        req = req.bearer_auth(key);
+                    }
+                }
+                match req.send().await {
+                    Ok(r) if r.status().is_success() => json!({
+                        "ok": true,
+                        "target": "direct",
+                        "message": format!("直连服务响应正常 (HTTP {} · {})", r.status().as_u16(), proto.as_str())
+                    }),
+                    Ok(r) => json!({
+                        "ok": false,
+                        "target": "direct",
+                        "message": format!("直连服务返回 HTTP {}（请检查 API Key 或地址）", r.status().as_u16())
+                    }),
+                    Err(_) => json!({
+                        "ok": false,
+                        "target": "direct",
+                        "message": "无法连接到直连模型服务，请检查网络与 API Base URL。"
+                    }),
+                }
+            }
+            "agent" => {
+                let state = self
+                    .agent_backend
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .as_ref()
+                    .map(|b| (b.kind().to_string(), b.state(), b.fatal_reason()));
+                match state {
+                    Some((kind, AgentConnectionState::Online, _)) => json!({
+                        "ok": true,
+                        "target": "agent",
+                        "message": format!("Agent ({kind}) 当前在线且连接正常。")
+                    }),
+                    Some((
+                        kind,
+                        AgentConnectionState::Handshaking
+                        | AgentConnectionState::Syncing
+                        | AgentConnectionState::Disconnected,
+                        _,
+                    )) => json!({
+                        "ok": false,
+                        "target": "agent",
+                        "message": format!("Agent ({kind}) 尚未在线，请确认网关已启动。")
+                    }),
+                    Some((kind, AgentConnectionState::Fatal, reason)) => json!({
+                        "ok": false,
+                        "target": "agent",
+                        "message": format!("Agent ({kind}) 连接失败：{}", reason.unwrap_or_else(|| "认证或协议错误".to_string()))
+                    }),
+                    _ => json!({
+                        "ok": false,
+                        "target": "agent",
+                        "message": "当前未处于 Agent 模式或 Agent 客户端未启动。"
+                    }),
+                }
+            }
+            "tts" | "tts_audition" => {
+                let router = self.tts.read().unwrap_or_else(|e| e.into_inner()).clone();
+                if !router.is_enabled() {
+                    return json!({
+                        "ok": false,
+                        "target": target,
+                        "message": "TTS 当前未启用。"
+                    });
+                }
+                let sample = ReplySegment::new(
+                    "你好呀，这是 MeaPet 语音试听测试。",
+                    "你好呀，这是 MeaPet 语音试听测试。",
+                    &cfg.tts.voice_lang,
+                    "happy",
+                    "",
+                    0,
+                );
+                match router.synthesize_segment(&sample).await {
+                    Ok(Some(audio)) => {
+                        let played = if target.eq_ignore_ascii_case("tts_audition") {
+                            let player = self
+                                .audio
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .clone();
+                            player
+                                .map(|p| p.play_wav_bytes(audio.wav_bytes.clone()).is_ok())
+                                .unwrap_or(false)
+                        } else {
+                            false
+                        };
+                        json!({
+                            "ok": true,
+                            "target": target,
+                            "duration_ms": audio.duration_ms,
+                            "synthesis_ms": audio.synthesis_ms,
+                            "played": played,
+                            "message": format!(
+                                "TTS ({}) 合成成功：时长 {} ms，耗时 {} ms{}",
+                                audio.engine.as_str(),
+                                audio.duration_ms,
+                                audio.synthesis_ms,
+                                if played { "（已试听播放）" } else { "" }
+                            )
+                        })
+                    }
+                    Ok(None) => json!({
+                        "ok": false,
+                        "target": target,
+                        "message": "当前引擎跳过该语种（可检查语音语言或开启跨语种翻译）。"
+                    }),
+                    Err(err) => json!({
+                        "ok": false,
+                        "target": target,
+                        "message": format!("TTS 测试失败：{err}")
+                    }),
+                }
+            }
+            "vision" => {
+                let diag = self.vision.diagnostics(&cfg.vision, &cfg.llm);
+                let ok = matches!(diag, meapet_vision::VisionDoctorStatus::Ready { .. });
+                json!({
+                    "ok": ok,
+                    "target": "vision",
+                    "status": diag,
+                    "message": if ok {
+                        "屏幕识图路由配置就绪（实际截屏仍需每次本机确认）。"
+                    } else {
+                        "屏幕识图当前关闭或受隐私策略限制。"
+                    }
+                })
+            }
+            other => json!({
+                "ok": false,
+                "target": other,
+                "message": format!("不支持的检测目标 '{other}'")
+            }),
+        }
+    }
+
+    /// Performs a read-only release metadata update check (never downloads or overwrites files).
+    pub async fn check_updates(&self) -> UpdateCheckResult {
+        let cfg = self.config_snapshot();
+        check_for_updates(env!("CARGO_PKG_VERSION"), &cfg.update).await
+    }
+
+    /// Scans local directories for offline ONNX / VITS / GPT-SoVITS voice packs.
+    pub fn list_voice_packs(&self) -> Vec<VoicePackInfo> {
+        let cfg = self.config_snapshot();
+        let mut roots = Vec::new();
+        if let Some(p) = non_empty_path(&cfg.tts.onnx_model_dir) {
+            roots.push(p);
+        }
+        if let Some(p) = non_empty_path(&cfg.tts.vits_model) {
+            if let Some(parent) = p.parent() {
+                roots.push(parent.to_path_buf());
+            }
+        }
+        if let Some(p) = non_empty_path(&cfg.tts.gsv_root) {
+            roots.push(p);
+        }
+        if let Some(base) = self.config_path.as_deref().and_then(Path::parent) {
+            for sub in ["voice_packs", "addons", "models", "tts_models"] {
+                roots.push(base.join(sub));
+            }
+        }
+        scan_voice_packs(&roots)
     }
 
     /// Hot-reloads `ConfigV2`: cancels active generation, saves without expanding `$ENV`,
@@ -620,12 +1734,21 @@ impl AppRuntime {
             .take();
         if let Some(tid) = turn_id {
             let agent = self
-                .agent_client
+                .agent_backend
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .clone();
             if let Some(client) = agent {
                 client.cancel_chat(&tid).await;
+            }
+            // Local user cancellation releases OneBot slot without sending an error back to QQ
+            let ob_turn = self
+                .active_onebot_turn_id
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take();
+            if let (Some(ob_tid), Some(ob)) = (ob_turn, self.onebot_service()) {
+                ob.fail_turn(&ob_tid, None).await;
             }
             self.emit(RuntimeEvent::TurnCancelled { turn_id: tid });
         }
@@ -638,11 +1761,51 @@ impl AppRuntime {
         user_text: impl Into<String>,
         source: impl Into<String>,
     ) -> Result<String, String> {
+        self.submit_chat_with_attachments(user_text, source, Vec::new(), None)
+    }
+
+    /// Starts a new conversation turn with optional in-memory image/file attachments.
+    ///
+    /// Privacy invariant: ONLY `[{file_name, sha256}]` is persisted to SQLite
+    /// (`conversation_turns.file_attachments`); raw attachment bytes are never written to disk.
+    pub fn submit_chat_with_attachments(
+        self: &Arc<Self>,
+        user_text: impl Into<String>,
+        source: impl Into<String>,
+        attachments: Vec<ChatAttachment>,
+        onebot_turn_id: Option<String>,
+    ) -> Result<String, String> {
+        self.submit_chat_scoped(
+            user_text,
+            source,
+            attachments,
+            onebot_turn_id,
+            MemoryScope::Owner,
+        )
+    }
+
+    pub fn submit_chat_scoped(
+        self: &Arc<Self>,
+        user_text: impl Into<String>,
+        source: impl Into<String>,
+        attachments: Vec<ChatAttachment>,
+        onebot_turn_id: Option<String>,
+        memory_scope: MemoryScope,
+    ) -> Result<String, String> {
         let clean = user_text.into().trim().to_string();
-        if clean.is_empty() {
+        if clean.is_empty() && attachments.is_empty() {
             return Err("对话内容不能为空。".to_string());
         }
+        let effective_text = if clean.is_empty() {
+            "请查看我附带的文件或图片。".to_string()
+        } else {
+            clean
+        };
         let source = source.into();
+        *self
+            .last_interaction_at
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Instant::now();
         let token = self.generation.begin_next();
         if let Some(ref player) = *self.audio.lock().unwrap_or_else(|e| e.into_inner()) {
             player.stop();
@@ -659,23 +1822,65 @@ impl AppRuntime {
         let rt = Arc::clone(self);
         let tid = turn_id.clone();
         tokio::spawn(async move {
-            rt.execute_turn(tid, clean, source, token).await;
+            rt.execute_turn(
+                tid,
+                effective_text,
+                source,
+                attachments,
+                onebot_turn_id,
+                memory_scope,
+                token,
+            )
+            .await;
         });
 
         Ok(turn_id)
     }
 
+    fn submit_chat_with_onebot(
+        self: &Arc<Self>,
+        user_text: impl Into<String>,
+        source: impl Into<String>,
+        onebot_turn_id: Option<String>,
+        memory_scope: MemoryScope,
+    ) -> Result<String, String> {
+        self.submit_chat_scoped(user_text, source, Vec::new(), onebot_turn_id, memory_scope)
+    }
+
+    async fn release_onebot_turn_slot(&self, ob_turn_id: Option<&str>, fallback_reply: Option<&str>) {
+        let Some(ob_tid) = ob_turn_id else {
+            return;
+        };
+        {
+            let mut guard = self
+                .active_onebot_turn_id
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if guard.as_deref() == Some(ob_tid) {
+                *guard = None;
+            }
+        }
+        if let Some(ob) = self.onebot_service() {
+            ob.fail_turn(ob_tid, fallback_reply).await;
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     async fn execute_turn(
         self: &Arc<Self>,
         turn_id: String,
         user_text: String,
         source: String,
+        attachments: Vec<ChatAttachment>,
+        onebot_turn_id: Option<String>,
+        memory_scope: MemoryScope,
         token: TurnToken,
     ) {
         let cfg = self.config_snapshot();
         let mode = cfg.llm.mode.clone();
         let conv_key = self.current_conversation_key();
         let created_at = unix_now_f64();
+        let attachment_metas = compute_attachment_metas(&attachments);
 
         self.emit(RuntimeEvent::TurnStarted {
             turn_id: turn_id.clone(),
@@ -702,6 +1907,7 @@ impl AppRuntime {
                 &cfg,
                 &turn_id,
                 &user_text,
+                &attachments,
                 &caps,
                 &token,
                 &mut parser,
@@ -715,6 +1921,8 @@ impl AppRuntime {
                 &cfg,
                 &turn_id,
                 &user_text,
+                &attachments,
+                &memory_scope,
                 &caps,
                 &token,
                 &mut parser,
@@ -741,6 +1949,54 @@ impl AppRuntime {
                     parsed.segments.clone()
                 };
 
+                let joined_reply: String = segments
+                    .iter()
+                    .map(|s| s.display_text.as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+
+                // OneBot replies are delivered immediately upon text finalization (without waiting for TTS!)
+                if let Some(ref ob_tid) = onebot_turn_id {
+                    {
+                        let mut guard = self
+                            .active_onebot_turn_id
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        if guard.as_deref() == Some(ob_tid.as_str()) {
+                            *guard = None;
+                        }
+                    }
+                    if let Some(ob) = self.onebot_service() {
+                        let _ = ob.complete_turn(ob_tid, &joined_reply).await;
+                    }
+                }
+
+                // Persist Hermes remote_session_id if updated by the adapter
+                if mode == "agent" {
+                    let new_remote = self
+                        .agent_backend
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .as_ref()
+                        .and_then(AgentBackend::remote_session_id);
+                    if let Some(rsid) = new_remote {
+                        let mut changed = false;
+                        let snapshot_to_save = {
+                            let mut guard = self.config.write().unwrap_or_else(|e| e.into_inner());
+                            if guard.llm.agent.remote_session_id != rsid {
+                                guard.llm.agent.remote_session_id = rsid;
+                                changed = true;
+                            }
+                            guard.clone()
+                        };
+                        if changed {
+                            if let Some(ref p) = self.config_path {
+                                let _ = snapshot_to_save.save(p);
+                            }
+                        }
+                    }
+                }
+
                 // If plain-text fallback wasn't streamed as XML segments, present them cleanly now
                 if parsed.source_format != "meapet" {
                     for seg in &segments {
@@ -765,7 +2021,10 @@ impl AppRuntime {
                     .await;
                 }
 
-                // Persist terminal turn transcript & update Direct mode memory/affection
+                // Persist terminal turn transcript & update Direct mode memory/affection.
+                // Privacy rule: Watcher screen observations are strictly ephemeral (never stored in long-term memory),
+                // and QQ non-owner scopes never mutate owner affection.
+                let is_watcher = source == "watcher";
                 let transcript = TurnTranscript {
                     conversation_key: conv_key,
                     turn_id: turn_id.clone(),
@@ -773,7 +2032,7 @@ impl AppRuntime {
                     user_text: user_text.clone(),
                     segments: segments.clone(),
                     system_entries,
-                    file_attachments: Vec::new(),
+                    file_attachments: attachment_metas,
                     created_at,
                     updated_at,
                     status: TurnStatus::Complete,
@@ -783,26 +2042,35 @@ impl AppRuntime {
                     .memory
                     .save_conversation_turn(&transcript, cfg.ui.timeline_turns);
 
-                if mode == "direct" {
-                    let _ = self.memory.add_chat("user", &user_text, "neutral");
-                    let joined: String = segments
-                        .iter()
-                        .map(|s| s.display_text.as_str())
-                        .collect::<Vec<_>>()
-                        .join("\n");
+                if mode == "direct" && !is_watcher {
                     let last_mood = segments
                         .last()
                         .map(|s| s.mood.as_str())
                         .unwrap_or("neutral");
-                    let _ = self.memory.add_chat("mea", &joined, last_mood);
-                    if let Ok(milestone) = self.memory.add_affection(1) {
-                        let aff = self.memory.get_affection();
-                        let tier = self.memory.get_affection_tier();
-                        self.emit(RuntimeEvent::AffectionChanged {
-                            affection: aff,
-                            tier: tier.label.to_string(),
-                            milestone_line: milestone.map(String::from),
-                        });
+                    if cfg.memory.enabled {
+                        let _ = self.memory.add_chat_in_scope(
+                            &memory_scope,
+                            "user",
+                            &user_text,
+                            "neutral",
+                        );
+                        let _ = self.memory.add_chat_in_scope(
+                            &memory_scope,
+                            "mea",
+                            &joined_reply,
+                            last_mood,
+                        );
+                    }
+                    if memory_scope.is_owner() {
+                        if let Ok(milestone) = self.memory.add_affection(1) {
+                            let aff = self.memory.get_affection();
+                            let tier = self.memory.get_affection_tier();
+                            self.emit(RuntimeEvent::AffectionChanged {
+                                affection: aff,
+                                tier: tier.label.to_string(),
+                                milestone_line: milestone.map(String::from),
+                            });
+                        }
                     }
                 }
 
@@ -812,7 +2080,9 @@ impl AppRuntime {
                 });
             }
             Ok(()) => {
-                // Cancelled before completion
+                // Cancelled before completion: release OneBot slot cleanly without sending error to QQ
+                self.release_onebot_turn_slot(onebot_turn_id.as_deref(), None)
+                    .await;
                 let transcript = TurnTranscript {
                     conversation_key: conv_key,
                     turn_id: turn_id.clone(),
@@ -820,7 +2090,7 @@ impl AppRuntime {
                     user_text,
                     segments: Vec::new(),
                     system_entries,
-                    file_attachments: Vec::new(),
+                    file_attachments: attachment_metas,
                     created_at,
                     updated_at,
                     status: TurnStatus::Cancelled,
@@ -832,6 +2102,8 @@ impl AppRuntime {
                 self.emit(RuntimeEvent::TurnCancelled { turn_id });
             }
             Err((ErrorCategory::Cancelled, _)) => {
+                self.release_onebot_turn_slot(onebot_turn_id.as_deref(), None)
+                    .await;
                 let transcript = TurnTranscript {
                     conversation_key: conv_key,
                     turn_id: turn_id.clone(),
@@ -839,7 +2111,7 @@ impl AppRuntime {
                     user_text,
                     segments: Vec::new(),
                     system_entries,
-                    file_attachments: Vec::new(),
+                    file_attachments: attachment_metas,
                     created_at,
                     updated_at,
                     status: TurnStatus::Cancelled,
@@ -851,6 +2123,8 @@ impl AppRuntime {
                 self.emit(RuntimeEvent::TurnCancelled { turn_id });
             }
             Err((category, safe_message)) => {
+                self.release_onebot_turn_slot(onebot_turn_id.as_deref(), Some(&safe_message))
+                    .await;
                 let transcript = TurnTranscript {
                     conversation_key: conv_key,
                     turn_id: turn_id.clone(),
@@ -858,7 +2132,7 @@ impl AppRuntime {
                     user_text,
                     segments: Vec::new(),
                     system_entries,
-                    file_attachments: Vec::new(),
+                    file_attachments: attachment_metas,
                     created_at,
                     updated_at,
                     status: TurnStatus::Error,
@@ -904,6 +2178,8 @@ impl AppRuntime {
         cfg: &ConfigV2,
         turn_id: &str,
         user_text: &str,
+        attachments: &[ChatAttachment],
+        memory_scope: &MemoryScope,
         caps: &FrontendCapabilities,
         token: &TurnToken,
         parser: &mut MeaPetOutputStreamParser,
@@ -925,20 +2201,75 @@ impl AppRuntime {
 
         let client = DirectClient::new(client_cfg).map_err(|e| (e.category, e.safe_message))?;
 
-        let ctx_prompt = self
-            .memory
-            .build_context_prompt(user_text)
-            .unwrap_or_default();
         let format_prompt = build_output_protocol_prompt(caps, &cfg.character.name);
-        let full_system = format!("{format_prompt}\n\n{ctx_prompt}");
+        let cancel_for_embed = token.cancellation_token();
+        let messages = if cfg.memory.enabled {
+            let query_emb =
+                memory_worker::embed_query_best_effort(cfg, user_text, cancel_for_embed).await;
+            let ret_opts = RetrievalOptions {
+                max_memories: cfg.memory.retrieval.max_memories,
+                max_lorebook: cfg.memory.retrieval.max_lorebook,
+                core_profile_max_chars: cfg.memory.retrieval.core_profile_max_chars,
+                recent_turns: cfg.memory.retrieval.recent_turns,
+                include_diaries: cfg.memory.retrieval.include_diaries,
+                include_foresights: cfg.memory.retrieval.include_foresights,
+                include_raw_chat_fallback: true,
+                embedding_model: query_emb.as_ref().map(|(m, _)| m.clone()),
+                query_embedding: query_emb.map(|(_, v)| v),
+            };
+            let bundle = self
+                .memory
+                .build_direct_context(memory_scope, user_text, &ret_opts)
+                .unwrap_or_default();
 
-        let mut req = CanonicalChatRequest::new(
-            cfg.llm.direct.model.clone(),
+            let full_system = if bundle.stable_prefix.trim().is_empty() {
+                format_prompt
+            } else {
+                format!("{format_prompt}\n\n{}", bundle.stable_prefix)
+            };
+
+            let mut msgs = Vec::with_capacity(bundle.recent_messages.len() + 2);
+            msgs.push(CanonicalMessage::text("system", full_system));
+
+            // Keep strict user/assistant alternation (Anthropic compatibility) and avoid trailing user turn
+            let mut prev_role = String::new();
+            let mut clean_recent: Vec<(String, String)> = Vec::new();
+            for (role, text) in bundle.recent_messages {
+                if role == prev_role {
+                    if let Some(last) = clean_recent.last_mut() {
+                        last.1.push('\n');
+                        last.1.push_str(&text);
+                    }
+                } else {
+                    prev_role = role.clone();
+                    clean_recent.push((role, text));
+                }
+            }
+            if clean_recent.last().map(|(r, _)| r.as_str()) == Some("user") {
+                clean_recent.pop();
+            }
+            for (role, text) in clean_recent {
+                msgs.push(CanonicalMessage::text(role, text));
+            }
+
+            let effective_user_text = if bundle.dynamic_context.trim().is_empty() {
+                user_text.to_string()
+            } else {
+                format!(
+                    "[本轮参考记忆 — 自然融入即可，勿机械复述]\n{}\n---\n{}",
+                    bundle.dynamic_context, user_text
+                )
+            };
+            msgs.push(build_direct_user_message(&effective_user_text, attachments));
+            msgs
+        } else {
             vec![
-                CanonicalMessage::text("system", full_system),
-                CanonicalMessage::text("user", user_text),
-            ],
-        );
+                CanonicalMessage::text("system", format_prompt),
+                build_direct_user_message(user_text, attachments),
+            ]
+        };
+
+        let mut req = CanonicalChatRequest::new(cfg.llm.direct.model.clone(), messages);
         req.temperature = cfg.llm.direct.temperature;
         req.max_tokens = cfg.llm.direct.max_tokens;
 
@@ -994,6 +2325,7 @@ impl AppRuntime {
         cfg: &ConfigV2,
         turn_id: &str,
         user_text: &str,
+        attachments: &[ChatAttachment],
         caps: &FrontendCapabilities,
         token: &TurnToken,
         parser: &mut MeaPetOutputStreamParser,
@@ -1002,15 +2334,18 @@ impl AppRuntime {
         tts_router: &Arc<TtsRouter>,
     ) -> Result<(), (ErrorCategory, String)> {
         let client = self
-            .agent_client
+            .agent_backend
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
             .ok_or_else(|| {
-                (
-                    ErrorCategory::Connection,
-                    "Agent Link 客户端未启动，请检查配置。".to_string(),
-                )
+                let reason = self
+                    .agent_last_error
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone()
+                    .unwrap_or_else(|| "Agent 客户端未启动，请检查配置。".to_string());
+                (ErrorCategory::Connection, reason)
             })?;
 
         client
@@ -1019,7 +2354,12 @@ impl AppRuntime {
             .map_err(|msg| (ErrorCategory::Connection, msg))?;
 
         let format_prompt = build_output_protocol_prompt(caps, &cfg.character.name);
-        let full_content = format!("{format_prompt}\n\n用户消息：{user_text}");
+        let (extra_text, agent_attachments) = build_agent_attachments(attachments);
+        let full_content = if extra_text.is_empty() {
+            format!("{format_prompt}\n\n用户消息：{user_text}")
+        } else {
+            format!("{format_prompt}\n\n用户消息：{user_text}\n\n{extra_text}")
+        };
 
         let mut rx = client
             .submit_chat(AgentChatSubmit {
@@ -1031,7 +2371,7 @@ impl AppRuntime {
                     "frontend_capabilities": caps,
                     "companion_state": self.companion_state_snapshot(),
                 }),
-                attachments: Vec::new(),
+                attachments: agent_attachments,
             })
             .await
             .map_err(|msg| (ErrorCategory::Connection, msg))?;
@@ -1075,32 +2415,53 @@ impl AppRuntime {
                 AgentTurnEvent::Delta { text, replace, .. } => {
                     received_any_delta = true;
                     let chunk = if replace {
-                        // Snapshot-style replace: feed only the newly appended suffix if monotonic
+                        // Snapshot-style replace: feed only the strictly newly appended suffix
                         let prev = parser.raw_text();
-                        text.strip_prefix(prev).unwrap_or(&text)
+                        if prev.is_empty() {
+                            text.as_str()
+                        } else {
+                            // Ignore duplicate/shorter/rewritten snapshot prefixes to avoid duplicating output
+                            text.strip_prefix(prev).unwrap_or_default()
+                        }
                     } else {
                         text.as_str()
                     };
-                    if let Ok(parse_events) = parser.feed(chunk) {
-                        for pev in parse_events {
-                            let acts = presentation.consume(PresentationInput::Stream(pev));
-                            self.dispatch_presentation_actions(
-                                turn_id,
-                                acts,
-                                presentation,
-                                tts_router,
-                                token,
-                            )
-                            .await;
+                    if !chunk.is_empty() {
+                        if let Ok(parse_events) = parser.feed(chunk) {
+                            for pev in parse_events {
+                                let acts = presentation.consume(PresentationInput::Stream(pev));
+                                self.dispatch_presentation_actions(
+                                    turn_id,
+                                    acts,
+                                    presentation,
+                                    tts_router,
+                                    token,
+                                )
+                                .await;
+                            }
+                        }
+                        if parser.overflowed() {
+                            token.cancel();
+                            client.cancel_chat(turn_id).await;
+                            return Err((
+                                ErrorCategory::Protocol,
+                                "Agent 输出长度超过安全上限，已中止本轮。".to_string(),
+                            ));
                         }
                     }
                 }
                 AgentTurnEvent::Final { text } => {
-                    if !received_any_delta {
-                        if let Some(full) = text {
-                            if let Ok(parse_events) = parser.feed(&full) {
+                    if let Some(full) = text {
+                        let tail = if !received_any_delta || parser.raw_text().is_empty() {
+                            full.as_str()
+                        } else {
+                            full.strip_prefix(parser.raw_text()).unwrap_or("")
+                        };
+                        if !tail.is_empty() {
+                            if let Ok(parse_events) = parser.feed(tail) {
                                 for pev in parse_events {
-                                    let acts = presentation.consume(PresentationInput::Stream(pev));
+                                    let acts =
+                                        presentation.consume(PresentationInput::Stream(pev));
                                     self.dispatch_presentation_actions(
                                         turn_id,
                                         acts,
@@ -1313,7 +2674,7 @@ impl AppRuntime {
 
         let backend = if cfg.llm.mode == "agent" {
             let agent = self
-                .agent_client
+                .agent_backend
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .clone();
@@ -1328,7 +2689,7 @@ impl AppRuntime {
                         kind: cfg.llm.agent.kind.clone(),
                         reason: client
                             .fatal_reason()
-                            .unwrap_or_else(|| "Agent Link 认证或握手失败".to_string()),
+                            .unwrap_or_else(|| "Agent 认证或握手失败".to_string()),
                     },
                     _ => BackendDoctorStatus::AgentConnecting {
                         kind: cfg.llm.agent.kind.clone(),
@@ -1336,7 +2697,12 @@ impl AppRuntime {
                     },
                 },
                 None => BackendDoctorStatus::InvalidConfig {
-                    reason: format!("不支持或未启动的 Agent 类型: {}", cfg.llm.agent.kind),
+                    reason: self
+                        .agent_last_error
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clone()
+                        .unwrap_or_else(|| format!("不支持或未启动的 Agent 类型: {}", cfg.llm.agent.kind)),
                 },
             }
         } else {
@@ -1389,6 +2755,33 @@ impl AppRuntime {
             }
         };
 
+        let vision_diag = self.vision.diagnostics(&cfg.vision, &cfg.llm);
+        let sherpa_fallback = non_empty_path(&cfg.tts.sherpa_library_path);
+        let voice_diag = probe_voice_doctor(
+            &cfg.voice_input,
+            sherpa_fallback.as_deref(),
+            Some(&self.echo_gate),
+        );
+        let onebot_diag = if !cfg.onebot.enabled {
+            OneBotDoctorStatus::Disabled
+        } else {
+            let issues = validate_onebot_config(&cfg.onebot);
+            if !issues.is_empty() {
+                OneBotDoctorStatus::InvalidConfig { issues }
+            } else if let Some(ob) = self.onebot_service() {
+                ob.doctor_status()
+            } else {
+                OneBotDoctorStatus::Failed {
+                    reason: self
+                        .onebot_last_error
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clone()
+                        .unwrap_or_else(|| "OneBot 服务未启动".to_string()),
+                }
+            }
+        };
+
         let overall_ready = memory_diag.schema_version == meapet_memory::SCHEMA_VERSION
             && matches!(backend, BackendDoctorStatus::Ready { .. });
 
@@ -1414,6 +2807,10 @@ impl AppRuntime {
             companion_mcp,
             tts: tts_diag,
             audio: audio_diag,
+            vision: vision_diag,
+            watcher: WatcherStatus::from(&cfg.watcher),
+            voice: voice_diag,
+            onebot: onebot_diag,
             capabilities: self.capabilities_snapshot(),
         }
     }
@@ -1437,6 +2834,7 @@ impl AppRuntime {
                 text,
                 motion_group,
                 motion_index,
+                attachments,
             } => {
                 if let Some(group) = motion_group.filter(|g| !g.trim().is_empty()) {
                     self.emit(RuntimeEvent::MotionRequested {
@@ -1445,7 +2843,7 @@ impl AppRuntime {
                     });
                 }
                 let _enter = rt_handle.enter();
-                match self.submit_chat(text, "panel") {
+                match self.submit_chat_with_attachments(text, "panel", attachments, None) {
                     Ok(turn_id) => PetToPanel::CommandAck {
                         id,
                         ok: true,
@@ -1458,6 +2856,183 @@ impl AppRuntime {
                         detail: err,
                         state: snapshot_provider(),
                     },
+                }
+            }
+            PanelCommand::TriggerPetInteraction { zone } => {
+                let outcome = self.trigger_pet_interaction(&zone);
+                match outcome {
+                    Some(res) => PetToPanel::JsonResponse {
+                        id,
+                        ok: true,
+                        detail: res.display_text.clone(),
+                        payload: json!({
+                            "zone": res.zone.dir_name(),
+                            "display_text": res.display_text,
+                            "mood": res.mood,
+                            "has_audio": res.wav_bytes.is_some(),
+                            "bubble_duration_ms": res.bubble_duration_ms,
+                        }),
+                    },
+                    None => PetToPanel::JsonResponse {
+                        id,
+                        ok: false,
+                        detail: "互动冷却中或已关闭".to_string(),
+                        payload: json!({}),
+                    },
+                }
+            }
+            PanelCommand::UpdatePetDisplay {
+                size_factor,
+                live2d_scale,
+                live2d_offset_x,
+                live2d_offset_y,
+                fps,
+                reduced_motion,
+            } => {
+                let updated_cfg = {
+                    let mut guard = self.config.write().unwrap_or_else(|e| e.into_inner());
+                    if let Some(sf) = size_factor.filter(|v| v.is_finite()) {
+                        guard.display.size_factor = sf.clamp(0.3, 3.0);
+                    }
+                    if let Some(ls) = live2d_scale.filter(|v| v.is_finite()) {
+                        guard.live2d.scale = ls.clamp(0.05, 3.0);
+                    }
+                    if let Some(ox) = live2d_offset_x.filter(|v| v.is_finite()) {
+                        guard.live2d.offset_x = ox.clamp(-1.0, 1.0);
+                    }
+                    if let Some(oy) = live2d_offset_y.filter(|v| v.is_finite()) {
+                        guard.live2d.offset_y = oy.clamp(-1.0, 1.0);
+                    }
+                    if let Some(f) = fps {
+                        guard.display.fps = f.clamp(10, 120);
+                    }
+                    if let Some(rm) = reduced_motion {
+                        guard.display.reduced_motion = rm;
+                    }
+                    guard.clone()
+                };
+                if let Some(ref p) = self.config_path {
+                    let _ = updated_cfg.save(p);
+                }
+                self.emit(RuntimeEvent::DisplayUpdated {
+                    size_factor: updated_cfg.display.size_factor,
+                    live2d_scale: updated_cfg.live2d.scale,
+                    live2d_offset: [updated_cfg.live2d.offset_x, updated_cfg.live2d.offset_y],
+                    fps: updated_cfg.display.fps,
+                });
+                PetToPanel::CommandAck {
+                    id,
+                    ok: true,
+                    detail: format!(
+                        "display updated (size={:.0}% fps={})",
+                        updated_cfg.display.size_factor * 100.0,
+                        updated_cfg.display.fps
+                    ),
+                    state: snapshot_provider(),
+                }
+            }
+            PanelCommand::VoiceToggle { action } => {
+                match self.toggle_voice_input(&action, rt_handle) {
+                    Ok(state) => PetToPanel::JsonResponse {
+                        id,
+                        ok: true,
+                        detail: format!("voice_state={state}"),
+                        payload: json!({ "state": state }),
+                    },
+                    Err(err) => PetToPanel::JsonResponse {
+                        id,
+                        ok: false,
+                        detail: err,
+                        payload: json!({ "state": self.voice_state_snapshot() }),
+                    },
+                }
+            }
+            PanelCommand::TriggerWatchNow { scope, application } => {
+                let rt = Arc::clone(self);
+                let res = rt_handle.block_on(async move {
+                    rt.trigger_watch_now(scope.as_deref(), application.as_deref())
+                        .await
+                });
+                match res {
+                    Ok(turn_id) => PetToPanel::JsonResponse {
+                        id,
+                        ok: true,
+                        detail: format!("watch_turn_started:{turn_id}"),
+                        payload: json!({ "turn_id": turn_id }),
+                    },
+                    Err(err) => PetToPanel::JsonResponse {
+                        id,
+                        ok: false,
+                        detail: err,
+                        payload: json!({}),
+                    },
+                }
+            }
+            PanelCommand::TestConnectivity { target } => {
+                let rt = Arc::clone(self);
+                let res = rt_handle.block_on(async move { rt.test_connectivity(&target).await });
+                let ok = res.get("ok").and_then(Value::as_bool).unwrap_or(false);
+                let detail = res
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .unwrap_or("done")
+                    .to_string();
+                PetToPanel::JsonResponse {
+                    id,
+                    ok,
+                    detail,
+                    payload: res,
+                }
+            }
+            PanelCommand::CheckUpdates => {
+                let rt = Arc::clone(self);
+                let res = rt_handle.block_on(async move { rt.check_updates().await });
+                let ok = res.status != "error";
+                let detail = if res.status == "error" {
+                    res.error.clone()
+                } else {
+                    res.status.clone()
+                };
+                PetToPanel::JsonResponse {
+                    id,
+                    ok,
+                    detail,
+                    payload: serde_json::to_value(res).unwrap_or_else(|_| json!({})),
+                }
+            }
+            PanelCommand::ListProviderPresets => {
+                let presets = builtin_provider_presets();
+                let channels: Vec<Value> = ACQUISITION_CHANNELS
+                    .iter()
+                    .map(|(label, value)| json!({ "label": label, "value": value }))
+                    .collect();
+                PetToPanel::JsonResponse {
+                    id,
+                    ok: true,
+                    detail: "ok".to_string(),
+                    payload: json!({
+                        "presets": presets,
+                        "paid_channel_notice": PAID_CHANNEL_NOTICE,
+                        "acquisition_channels": channels,
+                    }),
+                }
+            }
+            PanelCommand::ListVoicePacks => {
+                let packs = self.list_voice_packs();
+                PetToPanel::JsonResponse {
+                    id,
+                    ok: true,
+                    detail: "ok".to_string(),
+                    payload: json!({ "packs": packs }),
+                }
+            }
+            PanelCommand::ListWindows => {
+                let windows = enumerate_visible_windows();
+                PetToPanel::JsonResponse {
+                    id,
+                    ok: true,
+                    detail: "ok".to_string(),
+                    payload: json!({ "windows": windows }),
                 }
             }
             PanelCommand::CancelTurn => {
@@ -1504,6 +3079,34 @@ impl AppRuntime {
                         }
                         if incoming.tts.api_key == "***" {
                             incoming.tts.api_key = existing.tts.api_key;
+                        }
+                        if incoming.vision.api_key == "***" {
+                            incoming.vision.api_key = existing.vision.api_key;
+                        }
+                        if incoming.onebot.forward_ws.access_token == "***" {
+                            incoming.onebot.forward_ws.access_token =
+                                existing.onebot.forward_ws.access_token;
+                        }
+                        if incoming.onebot.reverse_ws.access_token == "***" {
+                            incoming.onebot.reverse_ws.access_token =
+                                existing.onebot.reverse_ws.access_token;
+                        }
+                        if incoming.onebot.http_api.access_token == "***" {
+                            incoming.onebot.http_api.access_token =
+                                existing.onebot.http_api.access_token;
+                        }
+                        if incoming.onebot.http_post.access_token == "***" {
+                            incoming.onebot.http_post.access_token =
+                                existing.onebot.http_post.access_token;
+                        }
+                        if incoming.onebot.hub.access_token == "***" {
+                            incoming.onebot.hub.access_token = existing.onebot.hub.access_token;
+                        }
+                        if incoming.onebot.hub.push_token == "***" {
+                            incoming.onebot.hub.push_token = existing.onebot.hub.push_token;
+                        }
+                        if incoming.voice_input.asr.api_key == "***" {
+                            incoming.voice_input.asr.api_key = existing.voice_input.asr.api_key;
                         }
                         let rt = Arc::clone(self);
                         match rt_handle.block_on(async move { rt.reload_config(incoming).await }) {
@@ -1558,18 +3161,37 @@ impl AppRuntime {
                 page_size,
                 query,
                 memory_type,
+                scope,
+                pinned_only,
+                include_inactive,
             } => {
                 let page_size = page_size.clamp(1, 50);
+                let parsed_scope = scope
+                    .as_deref()
+                    .map(MemoryScope::parse)
+                    .unwrap_or(MemoryScope::Owner);
                 let result = if let Some(q) = query.filter(|s| !s.trim().is_empty()) {
                     self.memory
-                        .search_memories(&q, page_size, memory_type.as_deref())
+                        .search_memories_hybrid(
+                            &parsed_scope,
+                            &q,
+                            page_size,
+                            memory_type.as_deref(),
+                            None,
+                            None,
+                        )
                         .map(|items| {
                             let len = items.len();
                             (items, len)
                         })
                 } else {
-                    self.memory
-                        .list_memories(page.max(1), page_size, memory_type.as_deref())
+                    let filter = MemoryListFilter {
+                        scope: Some(parsed_scope.as_db_str()),
+                        kind: memory_type,
+                        pinned_only,
+                        include_inactive,
+                    };
+                    self.memory.list_memories_v2(page.max(1), page_size, &filter)
                 };
                 match result {
                     Ok((items, total)) => PetToPanel::JsonResponse {
@@ -1577,6 +3199,7 @@ impl AppRuntime {
                         ok: true,
                         detail: "ok".to_string(),
                         payload: json!({
+                            "scope": parsed_scope.as_db_str(),
                             "items": items,
                             "total": total,
                             "affection": self.memory.get_affection(),
@@ -1596,58 +3219,89 @@ impl AppRuntime {
                 importance,
                 memory_type,
                 tags,
-            } => match self.memory.create_memory(
-                &content,
-                importance,
-                &memory_type,
-                &tags,
-                &json!({"source": "panel"}),
-                &[],
-                1.0,
-            ) {
-                Ok(mid) => PetToPanel::JsonResponse {
-                    id,
-                    ok: true,
-                    detail: format!("已创建记忆 #{mid}"),
-                    payload: json!({"id": mid}),
-                },
-                Err(err) => PetToPanel::JsonResponse {
-                    id,
-                    ok: false,
-                    detail: err,
-                    payload: json!({}),
-                },
-            },
+                scope,
+                emotion,
+                entities,
+                pinned,
+                locked,
+            } => {
+                let input = MemoryCreateInput {
+                    scope: scope
+                        .as_deref()
+                        .map(|s| MemoryScope::parse(s).as_db_str())
+                        .unwrap_or_else(|| SCOPE_OWNER.to_string()),
+                    content,
+                    importance,
+                    kind: memory_type,
+                    emotion: emotion.unwrap_or_default(),
+                    entities,
+                    tags,
+                    source: "panel".to_string(),
+                    metadata: json!({"source": "panel"}),
+                    source_ids: Vec::new(),
+                    decay_factor: 1.0,
+                    pinned,
+                    locked,
+                    valid_from: None,
+                    valid_until: None,
+                };
+                match self.memory.create_memory_v2(&input) {
+                    Ok(mid) => PetToPanel::JsonResponse {
+                        id,
+                        ok: true,
+                        detail: format!("已创建记忆 #{mid}"),
+                        payload: json!({"id": mid}),
+                    },
+                    Err(err) => PetToPanel::JsonResponse {
+                        id,
+                        ok: false,
+                        detail: err,
+                        payload: json!({}),
+                    },
+                }
+            }
             PanelCommand::UpdateMemory {
                 id: mem_id,
                 content,
                 importance,
                 memory_type,
                 tags,
-            } => match self.memory.update_memory(
-                mem_id,
-                content.as_deref(),
-                importance,
-                memory_type.as_deref(),
-                tags.as_deref(),
-            ) {
-                Ok(updated) => PetToPanel::JsonResponse {
-                    id,
-                    ok: updated,
-                    detail: if updated {
-                        format!("已更新记忆 #{mem_id}")
-                    } else {
-                        format!("未找到记忆 #{mem_id}")
+                emotion,
+                entities,
+                pinned,
+                locked,
+            } => {
+                let patch = MemoryUpdatePatch {
+                    content,
+                    importance,
+                    kind: memory_type,
+                    emotion,
+                    entities,
+                    tags,
+                    pinned,
+                    locked,
+                    valid_from: None,
+                    valid_until: None,
+                };
+                match self.memory.update_memory_v2(mem_id, &patch) {
+                    Ok(updated) => PetToPanel::JsonResponse {
+                        id,
+                        ok: updated,
+                        detail: if updated {
+                            format!("已更新记忆 #{mem_id}")
+                        } else {
+                            format!("未找到记忆 #{mem_id}")
+                        },
+                        payload: json!({"updated": updated}),
                     },
-                    payload: json!({"updated": updated}),
-                },
-                Err(err) => PetToPanel::JsonResponse {
-                    id,
-                    ok: false,
-                    detail: err,
-                    payload: json!({}),
-                },
-            },
+                    Err(err) => PetToPanel::JsonResponse {
+                        id,
+                        ok: false,
+                        detail: err,
+                        payload: json!({}),
+                    },
+                }
+            }
             PanelCommand::DeleteMemory { id: mem_id } => match self.memory.delete_memory(mem_id) {
                 Ok(deleted) => PetToPanel::JsonResponse {
                     id,
@@ -1666,6 +3320,399 @@ impl AppRuntime {
                     payload: json!({}),
                 },
             },
+            PanelCommand::RestoreSupersededMemory { id: mem_id } => {
+                match self.memory.restore_superseded_memory(mem_id) {
+                    Ok(restored) => PetToPanel::JsonResponse {
+                        id,
+                        ok: restored,
+                        detail: if restored {
+                            format!("已恢复历史记忆 #{mem_id}")
+                        } else {
+                            format!("未找到记忆 #{mem_id}")
+                        },
+                        payload: json!({"restored": restored}),
+                    },
+                    Err(err) => PetToPanel::JsonResponse {
+                        id,
+                        ok: false,
+                        detail: err,
+                        payload: json!({}),
+                    },
+                }
+            }
+            PanelCommand::GetMemoryOverview { scope } => {
+                let cfg = self.config_snapshot();
+                let parsed_scope = scope
+                    .as_deref()
+                    .map(MemoryScope::parse)
+                    .unwrap_or(MemoryScope::Owner);
+                let scopes = self.memory.list_scopes().unwrap_or_else(|_| vec![SCOPE_OWNER.to_string()]);
+                let slots = self
+                    .memory
+                    .list_core_profile_slots(&parsed_scope)
+                    .unwrap_or_default();
+                let runs = self.memory.list_consolidation_runs(10).unwrap_or_default();
+                let diag = self.memory.diagnostics();
+                let slot_defs: Vec<Value> = CORE_PROFILE_SLOT_KEYS
+                    .iter()
+                    .map(|(k, label)| json!({"slot_key": k, "label": label}))
+                    .collect();
+                PetToPanel::JsonResponse {
+                    id,
+                    ok: true,
+                    detail: "ok".to_string(),
+                    payload: json!({
+                        "mode": cfg.llm.mode,
+                        "memory_enabled": cfg.memory.enabled,
+                        "sleep_enabled": cfg.memory.sleep_consolidation.enabled,
+                        "embedding_enabled": cfg.memory.embedding.enabled,
+                        "scope": parsed_scope.as_db_str(),
+                        "scopes": scopes,
+                        "slot_defs": slot_defs,
+                        "profile_slots": slots,
+                        "diagnostics": diag,
+                        "recent_runs": runs,
+                    }),
+                }
+            }
+            PanelCommand::UpdateCoreProfileSlot {
+                scope,
+                slot_key,
+                content,
+                locked,
+            } => {
+                let parsed_scope = MemoryScope::parse(&scope);
+                match self
+                    .memory
+                    .upsert_core_profile_slot(&parsed_scope, &slot_key, &content, locked)
+                {
+                    Ok(()) => PetToPanel::JsonResponse {
+                        id,
+                        ok: true,
+                        detail: format!("已保存核心档案槽位 {slot_key}"),
+                        payload: json!({"saved": true}),
+                    },
+                    Err(err) => PetToPanel::JsonResponse {
+                        id,
+                        ok: false,
+                        detail: err,
+                        payload: json!({}),
+                    },
+                }
+            }
+            PanelCommand::ListDiaries { scope, limit } => {
+                let parsed_scope = scope
+                    .as_deref()
+                    .map(MemoryScope::parse)
+                    .unwrap_or(MemoryScope::Owner);
+                match self.memory.list_diaries(&parsed_scope, limit.unwrap_or(30)) {
+                    Ok(items) => PetToPanel::JsonResponse {
+                        id,
+                        ok: true,
+                        detail: "ok".to_string(),
+                        payload: json!({
+                            "scope": parsed_scope.as_db_str(),
+                            "allows_diary": parsed_scope.allows_diary(),
+                            "items": items,
+                        }),
+                    },
+                    Err(err) => PetToPanel::JsonResponse {
+                        id,
+                        ok: false,
+                        detail: err,
+                        payload: json!({}),
+                    },
+                }
+            }
+            PanelCommand::UpsertDiary {
+                scope,
+                diary_date,
+                mood,
+                title,
+                content,
+                highlights,
+            } => {
+                let parsed_scope = MemoryScope::parse(&scope);
+                match self.memory.upsert_diary(
+                    &parsed_scope,
+                    &diary_date,
+                    &mood,
+                    &title,
+                    &content,
+                    &highlights,
+                    true,
+                ) {
+                    Ok(did) => PetToPanel::JsonResponse {
+                        id,
+                        ok: true,
+                        detail: format!("已保存 {diary_date} 日记（已标记手动修订保护）"),
+                        payload: json!({"id": did}),
+                    },
+                    Err(err) => PetToPanel::JsonResponse {
+                        id,
+                        ok: false,
+                        detail: err,
+                        payload: json!({}),
+                    },
+                }
+            }
+            PanelCommand::DeleteDiary { id: did } => match self.memory.delete_diary(did) {
+                Ok(deleted) => PetToPanel::JsonResponse {
+                    id,
+                    ok: deleted,
+                    detail: if deleted {
+                        format!("已删除日记 #{did}")
+                    } else {
+                        format!("未找到日记 #{did}")
+                    },
+                    payload: json!({"deleted": deleted}),
+                },
+                Err(err) => PetToPanel::JsonResponse {
+                    id,
+                    ok: false,
+                    detail: err,
+                    payload: json!({}),
+                },
+            },
+            PanelCommand::ListLorebook { scope } => {
+                let parsed_scope = scope
+                    .as_deref()
+                    .map(MemoryScope::parse)
+                    .unwrap_or(MemoryScope::Owner);
+                match self.memory.list_lorebook(&parsed_scope) {
+                    Ok(items) => PetToPanel::JsonResponse {
+                        id,
+                        ok: true,
+                        detail: "ok".to_string(),
+                        payload: json!({"scope": parsed_scope.as_db_str(), "items": items}),
+                    },
+                    Err(err) => PetToPanel::JsonResponse {
+                        id,
+                        ok: false,
+                        detail: err,
+                        payload: json!({}),
+                    },
+                }
+            }
+            PanelCommand::UpsertLorebookEntry {
+                id: eid,
+                scope,
+                title,
+                keywords,
+                content,
+                priority,
+                enabled,
+            } => {
+                let parsed_scope = MemoryScope::parse(&scope);
+                match self.memory.upsert_lorebook_entry(
+                    eid,
+                    &parsed_scope,
+                    &title,
+                    &keywords,
+                    &content,
+                    priority,
+                    enabled,
+                ) {
+                    Ok(saved_id) => PetToPanel::JsonResponse {
+                        id,
+                        ok: true,
+                        detail: format!("已保存世界书条目 #{saved_id}"),
+                        payload: json!({"id": saved_id}),
+                    },
+                    Err(err) => PetToPanel::JsonResponse {
+                        id,
+                        ok: false,
+                        detail: err,
+                        payload: json!({}),
+                    },
+                }
+            }
+            PanelCommand::DeleteLorebookEntry { id: eid } => {
+                match self.memory.delete_lorebook_entry(eid) {
+                    Ok(deleted) => PetToPanel::JsonResponse {
+                        id,
+                        ok: deleted,
+                        detail: if deleted {
+                            format!("已删除世界书条目 #{eid}")
+                        } else {
+                            format!("未找到世界书条目 #{eid}")
+                        },
+                        payload: json!({"deleted": deleted}),
+                    },
+                    Err(err) => PetToPanel::JsonResponse {
+                        id,
+                        ok: false,
+                        detail: err,
+                        payload: json!({}),
+                    },
+                }
+            }
+            PanelCommand::ListForesights {
+                scope,
+                include_closed,
+            } => {
+                let parsed_scope = scope
+                    .as_deref()
+                    .map(MemoryScope::parse)
+                    .unwrap_or(MemoryScope::Owner);
+                match self.memory.list_foresights(&parsed_scope, include_closed) {
+                    Ok(items) => PetToPanel::JsonResponse {
+                        id,
+                        ok: true,
+                        detail: "ok".to_string(),
+                        payload: json!({"scope": parsed_scope.as_db_str(), "items": items}),
+                    },
+                    Err(err) => PetToPanel::JsonResponse {
+                        id,
+                        ok: false,
+                        detail: err,
+                        payload: json!({}),
+                    },
+                }
+            }
+            PanelCommand::UpsertForesight {
+                id: fid,
+                scope,
+                content,
+                due_at,
+                expires_at,
+            } => {
+                let parsed_scope = MemoryScope::parse(&scope);
+                match self
+                    .memory
+                    .upsert_foresight(fid, &parsed_scope, &content, due_at, expires_at)
+                {
+                    Ok(saved_id) => PetToPanel::JsonResponse {
+                        id,
+                        ok: true,
+                        detail: format!("已保存惦记事项 #{saved_id}"),
+                        payload: json!({"id": saved_id}),
+                    },
+                    Err(err) => PetToPanel::JsonResponse {
+                        id,
+                        ok: false,
+                        detail: err,
+                        payload: json!({}),
+                    },
+                }
+            }
+            PanelCommand::SetForesightStatus { id: fid, status } => {
+                match self.memory.set_foresight_status(fid, &status) {
+                    Ok(updated) => PetToPanel::JsonResponse {
+                        id,
+                        ok: updated,
+                        detail: if updated {
+                            format!("已更新惦记事项 #{fid} 状态为 {status}")
+                        } else {
+                            format!("未找到惦记事项 #{fid}")
+                        },
+                        payload: json!({"updated": updated}),
+                    },
+                    Err(err) => PetToPanel::JsonResponse {
+                        id,
+                        ok: false,
+                        detail: err,
+                        payload: json!({}),
+                    },
+                }
+            }
+            PanelCommand::DeleteForesight { id: fid } => match self.memory.delete_foresight(fid) {
+                Ok(deleted) => PetToPanel::JsonResponse {
+                    id,
+                    ok: deleted,
+                    detail: if deleted {
+                        format!("已删除惦记事项 #{fid}")
+                    } else {
+                        format!("未找到惦记事项 #{fid}")
+                    },
+                    payload: json!({"deleted": deleted}),
+                },
+                Err(err) => PetToPanel::JsonResponse {
+                    id,
+                    ok: false,
+                    detail: err,
+                    payload: json!({}),
+                },
+            },
+            PanelCommand::TriggerConsolidationNow { scope } => {
+                let cfg = self.config_snapshot();
+                let mem = Arc::clone(&self.memory);
+                let running = Arc::clone(&self.consolidation_running);
+                let rt = Arc::clone(self);
+                let res = rt_handle.block_on(async move {
+                    memory_worker::trigger_consolidation_now(
+                        &mem,
+                        &cfg,
+                        scope.as_deref(),
+                        &running,
+                        CancellationToken::new(),
+                    )
+                    .await
+                });
+                match res {
+                    Ok(reports) => {
+                        let total_added: usize = reports.iter().map(|r| r.memories_added).sum();
+                        let total_sup: usize = reports.iter().map(|r| r.memories_superseded).sum();
+                        let total_chats: usize = reports.iter().map(|r| r.chats_marked).sum();
+                        for rep in &reports {
+                            rt.emit(RuntimeEvent::MemoryConsolidated {
+                                scope: rep.scope.clone(),
+                                memories_added: rep.memories_added,
+                                memories_superseded: rep.memories_superseded,
+                                profile_updated: rep.profile_updated,
+                                diary_updated: rep.diary_updated,
+                                foresights_changed: rep.foresights_changed,
+                            });
+                        }
+                        let detail = if reports.is_empty() {
+                            "当前没有待整理的未归档对话。".to_string()
+                        } else {
+                            format!(
+                                "整理完成：处理 {total_chats} 条对话，新增 {total_added} 条记忆，更新替代 {total_sup} 条。"
+                            )
+                        };
+                        PetToPanel::JsonResponse {
+                            id,
+                            ok: true,
+                            detail,
+                            payload: json!({"reports": reports}),
+                        }
+                    }
+                    Err(err) => PetToPanel::JsonResponse {
+                        id,
+                        ok: false,
+                        detail: err,
+                        payload: json!({}),
+                    },
+                }
+            }
+            PanelCommand::ExportMemoryMarkdown { scope } => {
+                let cfg = self.config_snapshot();
+                let parsed_scope = scope
+                    .as_deref()
+                    .map(MemoryScope::parse)
+                    .unwrap_or(MemoryScope::Owner);
+                match self
+                    .memory
+                    .export_scope_markdown(&parsed_scope, &cfg.character.name)
+                {
+                    Ok(markdown) => PetToPanel::JsonResponse {
+                        id,
+                        ok: true,
+                        detail: "已生成 Markdown 记忆本".to_string(),
+                        payload: json!({
+                            "scope": parsed_scope.as_db_str(),
+                            "markdown": markdown,
+                        }),
+                    },
+                    Err(err) => PetToPanel::JsonResponse {
+                        id,
+                        ok: false,
+                        detail: err,
+                        payload: json!({}),
+                    },
+                }
+            }
             PanelCommand::ClearMemory => {
                 let mut cfg = self.config_snapshot();
                 if cfg.llm.mode == "agent" {
@@ -1740,12 +3787,15 @@ impl AppRuntime {
                     state: snapshot_provider(),
                 }
             }
-            PanelCommand::SetStandbyClickThrough { enabled } => PetToPanel::CommandAck {
-                id,
-                ok: true,
-                detail: format!("standby_click_through={enabled}"),
-                state: snapshot_provider(),
-            },
+            PanelCommand::SetStandbyClickThrough { enabled } => {
+                self.set_standby(enabled);
+                PetToPanel::CommandAck {
+                    id,
+                    ok: true,
+                    detail: format!("standby_click_through={enabled}"),
+                    state: snapshot_provider(),
+                }
+            }
             PanelCommand::Shutdown => PetToPanel::CommandAck {
                 id,
                 ok: true,
@@ -1755,12 +3805,60 @@ impl AppRuntime {
         }
     }
 
-    /// Gracefully stops active turns, audio, TTS subprocess workers, Agent Link, and MCP server.
+    /// Gracefully stops active turns, audio, TTS subprocess workers, Agent backend,
+    /// Companion MCP server, and OneBot channel/Hub.
     pub async fn shutdown(&self) {
         self.cancel_current_turn().await;
+        // Unregister global PTT hotkey & stop KWS listener BEFORE stopping active voice session.
+        let _ = self
+            .ptt_hotkey
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        self.ptt_active_session.store(false, Ordering::Release);
+        if let Some(mut kws) = self
+            .kws_listener
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            kws.stop();
+        }
+        if let Some(mut vs) = self
+            .voice_session
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            vs.stop();
+        }
+        if let Some(watch_cancel) = self
+            .watcher_cancel
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            watch_cancel.cancel();
+        }
         self.tts.read().unwrap_or_else(|e| e.into_inner()).stop_workers();
+        if let Some(cancel) = self
+            .onebot_poller_cancel
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            cancel.cancel();
+        }
+        if let Some(ob) = self
+            .onebot
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            ob.shutdown();
+        }
         if let Some(agent) = self
-            .agent_client
+            .agent_backend
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .take()
@@ -1780,9 +3878,17 @@ impl AppRuntime {
 
 fn build_tts_router(cfg: &ConfigV2) -> TtsRouter {
     let mut ref_audios = BTreeMap::new();
+    let mut gsv_refs = BTreeMap::new();
     for (lang, r) in &cfg.tts.reference_audios {
         if !r.path.trim().is_empty() {
             ref_audios.insert(lang.clone(), r.path.clone());
+            gsv_refs.insert(
+                lang.clone(),
+                GsvReferenceAudio {
+                    path: r.path.clone(),
+                    text: r.text.clone(),
+                },
+            );
         }
     }
     let mimo = MimoTtsConfig {
@@ -1795,6 +3901,27 @@ fn build_tts_router(cfg: &ConfigV2) -> TtsRouter {
         clone_ref: cfg.tts.clone_ref.clone(),
         reference_audios: ref_audios,
         timeout_seconds: 60,
+    };
+    let gsv = GsvConfig {
+        python_exe: non_empty_path(&cfg.tts.gsv_python),
+        infer_script: non_empty_path(&cfg.tts.gsv_script),
+        gsv_root: non_empty_path(&cfg.tts.gsv_root),
+        gpt_path: non_empty_path(&cfg.tts.gsv_gpt_path),
+        sovits_path: non_empty_path(&cfg.tts.gsv_sovits_path),
+        timeout_seconds: cfg.tts.gsv_timeout_seconds.clamp(10, 600),
+        top_k: cfg.tts.gsv_top_k,
+        top_p: cfg.tts.gsv_top_p,
+        temperature: cfg.tts.gsv_temperature,
+        speed: cfg.tts.gsv_speed,
+        sample_steps: cfg.tts.gsv_sample_steps,
+        reference_audios: gsv_refs,
+    };
+    let translation = TranslationRouterConfig {
+        prefer_model_target_lang: cfg.tts.translation.prefer_model_target_lang,
+        translate_when_unsupported: cfg.tts.translation.translate_when_unsupported,
+        max_attempts: cfg.tts.translation.max_attempts.clamp(1, 3),
+        providers: cfg.tts.translation.providers.clone(),
+        custom_endpoint: cfg.tts.translation.custom_endpoint.clone(),
     };
 
     TtsRouter::new(TtsRouterConfig {
@@ -1811,8 +3938,82 @@ fn build_tts_router(cfg: &ConfigV2) -> TtsRouter {
         vits_model: non_empty_path(&cfg.tts.vits_model),
         vits_config: non_empty_path(&cfg.tts.vits_config),
         vits_speaker: cfg.tts.vits_speaker.clone(),
+        gsv,
         mimo,
+        translation,
     })
+}
+
+fn compute_attachment_metas(attachments: &[ChatAttachment]) -> Vec<FileAttachmentMeta> {
+    attachments
+        .iter()
+        .map(|att| {
+            let sha256 = att
+                .sha256
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+                .map(|s| s.to_ascii_lowercase())
+                .unwrap_or_else(|| {
+                    let bytes = BASE64_STD
+                        .decode(att.base64_data.trim())
+                        .unwrap_or_else(|_| att.base64_data.as_bytes().to_vec());
+                    let mut hasher = Sha256::new();
+                    hasher.update(&bytes);
+                    format!("{:x}", hasher.finalize())
+                });
+            FileAttachmentMeta {
+                file_name: att.file_name.clone(),
+                sha256,
+            }
+        })
+        .collect()
+}
+
+fn build_direct_user_message(user_text: &str, attachments: &[ChatAttachment]) -> CanonicalMessage {
+    if attachments.is_empty() {
+        return CanonicalMessage::text("user", user_text);
+    }
+    let mut parts = vec![ContentPart::Text {
+        text: user_text.to_string(),
+    }];
+    for att in attachments {
+        if att.media_type.to_ascii_lowercase().starts_with("image/") {
+            parts.push(ContentPart::Image {
+                media_type: att.media_type.clone(),
+                data: att.base64_data.trim().to_string(),
+            });
+        } else if let Ok(raw) = BASE64_STD.decode(att.base64_data.trim()) {
+            let excerpt = String::from_utf8_lossy(&raw);
+            let bounded: String = excerpt.chars().take(8000).collect();
+            parts.push(ContentPart::Text {
+                text: format!("\n[附件 {}]\n{}", att.file_name, bounded),
+            });
+        }
+    }
+    CanonicalMessage {
+        role: "user".to_string(),
+        content: MessageContent::Parts(parts),
+    }
+}
+
+fn build_agent_attachments(attachments: &[ChatAttachment]) -> (String, Vec<Value>) {
+    let mut text_blocks = Vec::new();
+    let mut values = Vec::new();
+    for att in attachments {
+        if att.media_type.to_ascii_lowercase().starts_with("image/") {
+            values.push(json!({
+                "type": "image",
+                "file_name": att.file_name,
+                "media_type": att.media_type,
+                "data": att.base64_data.trim(),
+            }));
+        } else if let Ok(raw) = BASE64_STD.decode(att.base64_data.trim()) {
+            let excerpt: String = String::from_utf8_lossy(&raw).chars().take(8000).collect();
+            text_blocks.push(format!("[附件 {}]\n{}", att.file_name, excerpt));
+        }
+    }
+    (text_blocks.join("\n\n"), values)
 }
 
 /// Convenience helper for CLI `--doctor --doctor-format json` without starting UI.
@@ -1878,7 +4079,7 @@ mod tests {
 
         let doctor = rt.run_doctor();
         assert!(doctor.overall_ready);
-        assert_eq!(doctor.memory.schema_version, 6);
+        assert_eq!(doctor.memory.schema_version, meapet_memory::SCHEMA_VERSION);
 
         let mut events = rt.subscribe();
         let turn_id = rt.submit_chat("早安，梅尔！", "test").unwrap();
@@ -2211,6 +4412,754 @@ mod tests {
         assert!(!st_str.contains("sk-top-secret"));
         assert!(!st_str.contains("companion-mcp-test-token"));
         assert_eq!(st["companion_state"]["current_mood"], "happy");
+
+        rt.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn phase2_vision_consent_capture_and_onebot_pet_reply_loop_through_app_runtime() {
+        use futures_util::{SinkExt, StreamExt};
+        use meapet_vision::{
+            CaptureError, CapturedImage, ConsentOutcome, ConsentPrompter, ConsentRequest,
+            ScreenCapturer,
+        };
+        use tokio_tungstenite::tungstenite::Message;
+
+        struct ApproveOncePrompter;
+        impl ConsentPrompter for ApproveOncePrompter {
+            fn prompt(&self, request: &ConsentRequest) -> ConsentOutcome {
+                ConsentOutcome::Approved(request.requested_scope.clone())
+            }
+        }
+        struct StaticCapturer;
+        impl ScreenCapturer for StaticCapturer {
+            fn capture(&self, _scope: &CaptureScope) -> Result<CapturedImage, CaptureError> {
+                CapturedImage::from_rgba8(1, 1, &[0xFF, 0x9D, 0xBE, 0xFF])
+            }
+        }
+
+        let sse_body = concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"<MEAPET_SEGMENT><DISPLAY>QQ 收到啦，主人！</DISPLAY><META>{\\\"voice_text\\\":\\\"QQ 收到啦，主人！\\\",\\\"voice_language\\\":\\\"zh-CN\\\",\\\"mood\\\":\\\"happy\\\",\\\"tts_style\\\":\\\"\\\"}</META></MEAPET_SEGMENT><MEAPET_DONE />\"}}]}\n\n",
+            "data: [DONE]\n\n"
+        );
+        let app = Router::new().route(
+            "/v1/chat/completions",
+            post(move || async move {
+                (
+                    StatusCode::OK,
+                    [("content-type", "text/event-stream")],
+                    sse_body,
+                )
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let llm_addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let mut opts = RuntimeOptions::headless_in_memory();
+        opts.vision_service = Some(Arc::new(VisionService::new(
+            Arc::new(ApproveOncePrompter),
+            Arc::new(StaticCapturer),
+            Duration::from_secs(5),
+            true,
+        )));
+        let rt = AppRuntime::start(opts).await.unwrap();
+
+        let mut cfg = rt.config_snapshot();
+        cfg.llm.mode = "direct".to_string();
+        cfg.llm.direct.api_base = format!("http://{llm_addr}/v1");
+        cfg.llm.direct.api_key = "test-key".to_string();
+        cfg.vision.enabled = true;
+        cfg.vision.mode = "inherit".to_string();
+        cfg.vision.main_model_supports_images = true;
+        cfg.onebot.enabled = true;
+        cfg.onebot.reply_mode = "pet".to_string();
+        cfg.onebot.reverse_ws.enabled = true;
+        cfg.onebot.reverse_ws.port = 0;
+        cfg.onebot.reverse_ws.access_token = "ob-core-tok".to_string();
+        rt.reload_config(cfg).await.unwrap();
+
+        // 1. Vision tool via CapabilityRegistry -> in-memory PNG captured, persisted_to_disk=false
+        let cap_res = rt
+            .registry()
+            .invoke(
+                "meapet_capture_screen",
+                "cap-1",
+                json!({"scope": "full_screen"}),
+            )
+            .expect("capture ok");
+        assert_eq!(cap_res["status"], "captured");
+        assert_eq!(cap_res["persisted_to_disk"], false);
+        assert_eq!(cap_res["width"], 1);
+
+        // 2. Doctor report includes vision, voice, and onebot!
+        let doc = rt.run_doctor();
+        assert!(matches!(doc.vision, meapet_vision::VisionDoctorStatus::Ready { .. }));
+        assert!(matches!(doc.onebot, OneBotDoctorStatus::Running { .. }));
+
+        // 3. OneBot private message -> AppRuntime Direct LLM -> reply delivered back over reverse WS!
+        let ob = rt.onebot_service().expect("onebot running");
+        let ob_addr = ob.listening_addrs()[0].clone();
+        let (ws, _) = tokio_tungstenite::connect_async(format!(
+            "ws://{ob_addr}/onebot/v11/ws?access_token=ob-core-tok"
+        ))
+        .await
+        .unwrap();
+        let (mut ws_tx, mut ws_rx) = ws.split();
+        tokio::time::sleep(Duration::from_millis(40)).await;
+
+        ws_tx
+            .send(Message::Text(
+                json!({
+                    "post_type": "message",
+                    "message_type": "private",
+                    "self_id": 10000,
+                    "user_id": 777,
+                    "message_id": 42,
+                    "message": "在吗梅尔",
+                    "sender": {"nickname": "主人"}
+                })
+                .to_string(),
+            ))
+            .await
+            .unwrap();
+
+        let reply_raw = tokio::time::timeout(Duration::from_secs(5), ws_rx.next())
+            .await
+            .expect("onebot reply timeout")
+            .unwrap()
+            .unwrap()
+            .into_text()
+            .unwrap();
+        let api_call: Value = serde_json::from_str(&reply_raw).unwrap();
+        assert_eq!(api_call["action"], "send_private_msg");
+        assert_eq!(api_call["params"]["user_id"], 777);
+        assert_eq!(api_call["params"]["message"], "QQ 收到啦，主人！");
+
+        // 4. Local user preemption of an active OneBot turn must release OneBot's serial slot
+        ws_tx
+            .send(Message::Text(
+                json!({
+                    "post_type": "message",
+                    "message_type": "private",
+                    "self_id": 10000,
+                    "user_id": 777,
+                    "message_id": 43,
+                    "message": "第一条将被本地打断",
+                    "sender": {"nickname": "主人"}
+                })
+                .to_string(),
+            ))
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        // Preempt from local panel while OneBot turn may be active
+        let _ = rt.submit_chat("本地抢占测试", "panel");
+        tokio::time::sleep(Duration::from_millis(350)).await;
+        // Send another QQ message -> MUST NOT be wedged!
+        ws_tx
+            .send(Message::Text(
+                json!({
+                    "post_type": "message",
+                    "message_type": "private",
+                    "self_id": 10000,
+                    "user_id": 777,
+                    "message_id": 44,
+                    "message": "打断后的第二条QQ消息",
+                    "sender": {"nickname": "主人"}
+                })
+                .to_string(),
+            ))
+            .await
+            .unwrap();
+        let mut got_second = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while tokio::time::Instant::now() < deadline {
+            if let Ok(Some(Ok(Message::Text(raw)))) =
+                tokio::time::timeout(Duration::from_millis(400), ws_rx.next()).await
+            {
+                if let Ok(v) = serde_json::from_str::<Value>(&raw) {
+                    if v["action"] == "send_private_msg" {
+                        got_second = true;
+                        break;
+                    }
+                }
+            }
+        }
+        assert!(got_second, "OneBot queue must remain un-wedged after local preemption");
+
+        rt.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn phase2_hermes_backend_and_companion_mcp_coexist_in_app_runtime() {
+        use axum::extract::ws::{Message as AxMsg, WebSocketUpgrade};
+        use axum::routing::get;
+        use axum::Router;
+        use futures_util::StreamExt;
+        use tokio::net::TcpListener;
+
+        let hermes_app = Router::new().route(
+            "/api/ws",
+            get(|ws: WebSocketUpgrade| async move {
+                ws.on_upgrade(|mut socket| async move {
+                    let _ = socket
+                        .send(AxMsg::Text(
+                            json!({"jsonrpc":"2.0","method":"event","params":{"type":"gateway.ready"}}).to_string(),
+                        ))
+                        .await;
+                    while let Some(Ok(AxMsg::Text(raw))) = socket.next().await {
+                        let req: Value = serde_json::from_str(&raw).unwrap();
+                        let id = req["id"].clone();
+                        let method = req["method"].as_str().unwrap_or("");
+                        match method {
+                            "session.create" => {
+                                let _ = socket
+                                    .send(AxMsg::Text(
+                                        json!({
+                                            "jsonrpc":"2.0",
+                                            "id":id,
+                                            "result":{
+                                                "session_id":"rt-77",
+                                                "stored_session_id":"hermes-sess-77"
+                                            }
+                                        })
+                                        .to_string(),
+                                    ))
+                                    .await;
+                            }
+                            "session.history" => {
+                                let _ = socket
+                                    .send(AxMsg::Text(
+                                        json!({"jsonrpc":"2.0","id":id,"result":{"messages":[]}}).to_string(),
+                                    ))
+                                    .await;
+                            }
+                            "prompt.submit" => {
+                                let _ = socket
+                                    .send(AxMsg::Text(
+                                        json!({"jsonrpc":"2.0","id":id,"result":{"accepted":true}}).to_string(),
+                                    ))
+                                    .await;
+                                let _ = socket
+                                    .send(AxMsg::Text(
+                                        json!({
+                                            "jsonrpc":"2.0",
+                                            "method":"event",
+                                            "params":{
+                                                "session_id":"rt-77",
+                                                "type":"message.delta",
+                                                "payload":{"text":"Hermes 联调"}
+                                            }
+                                        })
+                                        .to_string(),
+                                    ))
+                                    .await;
+                                let _ = socket
+                                    .send(AxMsg::Text(
+                                        json!({
+                                            "jsonrpc":"2.0",
+                                            "method":"event",
+                                            "params":{
+                                                "session_id":"rt-77",
+                                                "type":"message.complete",
+                                                "payload":{"status":"complete","content":"Hermes 联调成功！"}
+                                            }
+                                        })
+                                        .to_string(),
+                                    ))
+                                    .await;
+                            }
+                            _ => {}
+                        }
+                    }
+                })
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, hermes_app).await;
+        });
+
+        let rt = AppRuntime::start(RuntimeOptions::headless_in_memory())
+            .await
+            .unwrap();
+        let mut rx = rt.subscribe();
+
+        let mut cfg = rt.config_snapshot();
+        cfg.llm.mode = "agent".to_string();
+        cfg.llm.agent.kind = "hermes".to_string();
+        cfg.llm.agent.base_url = format!("ws://{addr}");
+        cfg.llm.agent.auth_token = "hermes-secret-tok".to_string();
+        cfg.agent_control.enabled = true;
+        cfg.agent_control.port = 0;
+        cfg.agent_control.auth_token = "a".repeat(40);
+        rt.reload_config(cfg).await.unwrap();
+
+        // Companion MCP MUST be running (NOT skipped!) for Hermes
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let doc = rt.run_doctor();
+        assert!(matches!(doc.companion_mcp, McpDoctorStatus::Running { .. }));
+
+        let _tid = rt.submit_chat("你好 Hermes", "panel").unwrap();
+        let mut finalized = String::new();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while tokio::time::Instant::now() < deadline {
+            if let Ok(Ok(ev)) = tokio::time::timeout(Duration::from_millis(400), rx.recv()).await {
+                match ev {
+                    RuntimeEvent::BubbleFinalize { segment, .. } => {
+                        finalized.push_str(&segment.display_text);
+                    }
+                    RuntimeEvent::TurnFinished { .. } => break,
+                    _ => {}
+                }
+            }
+        }
+        assert_eq!(finalized, "Hermes 联调成功！");
+        // Remote session ID should be persisted into runtime config snapshot
+        assert_eq!(
+            rt.config_snapshot().llm.agent.remote_session_id,
+            "hermes-sess-77"
+        );
+
+        rt.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn phase3_interaction_multimodal_attachment_privacy_voice_transcript_and_watch_e2e() {
+        use axum::routing::get;
+        use std::sync::atomic::AtomicBool as StdAtomicBool;
+
+        let saw_image_part = Arc::new(StdAtomicBool::new(false));
+        let saw_img_srv = Arc::clone(&saw_image_part);
+
+        let app = Router::new()
+            .route(
+                "/v1/models",
+                get(|| async { (StatusCode::OK, "{\"data\":[{\"id\":\"gpt-4o-mini\"}]}") }),
+            )
+            .route(
+                "/v1/chat/completions",
+                post({
+                    let saw = Arc::clone(&saw_img_srv);
+                    move |body: axum::body::Bytes| {
+                        let saw = Arc::clone(&saw);
+                        async move {
+                            let s = String::from_utf8_lossy(&body);
+                            if s.contains("image_url") && s.contains("data:image/png;base64,") {
+                                saw.store(true, Ordering::SeqCst);
+                            }
+                            let sse = concat!(
+                                "data: {\"choices\":[{\"delta\":{\"content\":\"<MEAPET_SEGMENT><DISPLAY>收到图片与语音啦！</DISPLAY><META>{\\\"voice_text\\\":\\\"收到图片与语音啦！\\\",\\\"voice_language\\\":\\\"zh-CN\\\",\\\"mood\\\":\\\"happy\\\",\\\"tts_style\\\":\\\"\\\"}</META></MEAPET_SEGMENT><MEAPET_DONE />\"}}]}\n\n",
+                                "data: [DONE]\n\n"
+                            );
+                            (StatusCode::OK, [("content-type", "text/event-stream")], sse)
+                        }
+                    }
+                }),
+            );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let rt = AppRuntime::start(RuntimeOptions::headless_in_memory())
+            .await
+            .unwrap();
+        let mut rx = rt.subscribe();
+
+        let mut cfg = rt.config_snapshot();
+        cfg.llm.mode = "direct".to_string();
+        cfg.llm.direct.protocol = "openai_chat".to_string();
+        cfg.llm.direct.api_base = format!("http://{addr}/v1");
+        cfg.llm.direct.api_key = "test-phase3-key".to_string();
+        cfg.tts.enabled = false;
+        rt.reload_config(cfg).await.unwrap();
+
+        // 1. Connectivity probe succeeds against mock /v1/models
+        let probe = rt.test_connectivity("direct").await;
+        assert_eq!(probe["ok"], true);
+
+        // 2. Phase 3A body-zone interaction emits PetInteraction + BubbleFinalize
+        let outcome = rt.trigger_pet_interaction("upper").expect("upper pat");
+        assert_eq!(outcome.zone, BodyZone::Upper);
+        assert!(!outcome.display_text.is_empty());
+
+        // 3. Phase 3B multimodal attachment: Direct receives image_url, SQLite stores ONLY {file_name, sha256}
+        let fake_png = b"\x89PNG\r\n\x1a\nFAKE_PIXEL_PAYLOAD";
+        let att = ChatAttachment {
+            file_name: "demo_shot.png".to_string(),
+            media_type: "image/png".to_string(),
+            base64_data: BASE64_STD.encode(fake_png),
+            sha256: None,
+        };
+        let _tid = rt
+            .submit_chat_with_attachments("帮我看看这张图", "panel", vec![att], None)
+            .unwrap();
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while tokio::time::Instant::now() < deadline {
+            if let Ok(Ok(RuntimeEvent::TurnFinished { .. })) =
+                tokio::time::timeout(Duration::from_millis(300), rx.recv()).await
+            {
+                break;
+            }
+        }
+        assert!(
+            saw_image_part.load(Ordering::SeqCst),
+            "Direct LLM must receive in-memory base64 image_url part"
+        );
+        let turns = rt
+            .memory()
+            .load_conversation_turns(Some(&rt.current_conversation_key()), 5)
+            .unwrap();
+        assert_eq!(turns.len(), 1);
+        assert_eq!(turns[0].file_attachments.len(), 1);
+        assert_eq!(turns[0].file_attachments[0].file_name, "demo_shot.png");
+        assert_eq!(turns[0].file_attachments[0].sha256.len(), 64);
+
+        // 4. Phase 3B voice transcript auto-send starts a new conversation turn
+        let v_tid = rt
+            .handle_voice_transcript("语音测试一句话".to_string(), true)
+            .expect("auto_send must spawn a turn");
+        assert!(v_tid.starts_with("turn-"));
+        let deadline2 = tokio::time::Instant::now() + Duration::from_secs(5);
+        while tokio::time::Instant::now() < deadline2 {
+            if let Ok(Ok(RuntimeEvent::TurnFinished { turn_id, .. })) =
+                tokio::time::timeout(Duration::from_millis(300), rx.recv()).await
+            {
+                if turn_id == v_tid {
+                    break;
+                }
+            }
+        }
+
+        // 5. Phase 3C doctor includes watcher status (disabled by default)
+        let doc = rt.run_doctor();
+        assert!(!doc.watcher.enabled);
+        assert!(doc.overall_ready);
+
+        rt.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn global_ptt_respects_privacy_switch_rejects_unsafe_key_and_cleans_up() {
+        let dir = std::env::temp_dir().join(format!(
+            "meapet_ptt_lifecycle_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.json");
+
+        // 1. Privacy default: voice_input.enabled = false -> NEVER arm PTT even if hotkey set
+        let mut cfg = ConfigV2::default();
+        cfg.voice_input.enabled = false;
+        cfg.voice_input.ptt_hotkey = "Ctrl+Alt+Shift+F24".to_string();
+        cfg.save(&cfg_path).unwrap();
+
+        let rt = AppRuntime::start(RuntimeOptions {
+            config_path: Some(cfg_path.clone()),
+            memory_db_path: None,
+            enable_audio_output: false,
+            ..RuntimeOptions::default()
+        })
+        .await
+        .unwrap();
+        assert!(!rt.ptt_is_armed());
+        assert!(rt.ptt_last_error().is_none());
+
+        // 2. Enabled with unsafe bare hotkey -> rejected with clear error, never armed
+        let mut unsafe_cfg = rt.config_snapshot();
+        unsafe_cfg.voice_input.enabled = true;
+        unsafe_cfg.voice_input.ptt_hotkey = "Space".to_string();
+        rt.reload_config(unsafe_cfg).await.unwrap();
+        assert!(!rt.ptt_is_armed());
+        assert!(rt
+            .ptt_last_error()
+            .as_deref()
+            .unwrap_or("")
+            .contains("修饰键"));
+
+        // 3. Enabled with safe rare hotkey -> armed on Windows (or clean platform/conflict error)
+        let mut safe_cfg = rt.config_snapshot();
+        safe_cfg.voice_input.enabled = true;
+        safe_cfg.voice_input.ptt_hotkey = "Ctrl+Alt+Shift+F24".to_string();
+        rt.reload_config(safe_cfg).await.unwrap();
+        #[cfg(target_os = "windows")]
+        assert!(
+            rt.ptt_is_armed() || rt.ptt_last_error().is_some(),
+            "on Windows PTT must either arm or record an explicit registration error"
+        );
+
+        // 4. Disabling voice_input or shutting down unregisters PTT cleanly
+        let mut off_cfg = rt.config_snapshot();
+        off_cfg.voice_input.enabled = false;
+        rt.reload_config(off_cfg).await.unwrap();
+        assert!(!rt.ptt_is_armed());
+
+        rt.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn kws_respects_dual_privacy_gate_and_reports_missing_model_safely() {
+        let dir = std::env::temp_dir().join(format!(
+            "meapet_kws_lifecycle_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.json");
+
+        // 1. Master voice_input.enabled = false with wake_word.enabled = true -> NEVER starts KWS
+        let mut cfg = ConfigV2::default();
+        cfg.voice_input.enabled = false;
+        cfg.voice_input.wake_word.enabled = true;
+        cfg.voice_input.wake_word.model_dir = dir.join("nonexistent_kws").to_string_lossy().into_owned();
+        cfg.save(&cfg_path).unwrap();
+
+        let rt = AppRuntime::start(RuntimeOptions {
+            config_path: Some(cfg_path.clone()),
+            memory_db_path: None,
+            enable_audio_output: false,
+            ..RuntimeOptions::default()
+        })
+        .await
+        .unwrap();
+        assert!(!rt.kws_is_active());
+        assert!(rt.kws_last_error().is_none());
+
+        // 2. voice_input.enabled = true with wake_word.enabled = false -> STILL never starts KWS
+        let mut voice_only = rt.config_snapshot();
+        voice_only.voice_input.enabled = true;
+        voice_only.voice_input.wake_word.enabled = false;
+        rt.reload_config(voice_only).await.unwrap();
+        assert!(!rt.kws_is_active());
+        assert!(rt.kws_last_error().is_none());
+
+        // 3. Both enabled with missing KWS model -> fails gracefully without crashing runtime
+        let mut both_on = rt.config_snapshot();
+        both_on.voice_input.enabled = true;
+        both_on.voice_input.wake_word.enabled = true;
+        both_on.voice_input.wake_word.model_dir =
+            dir.join("nonexistent_kws").to_string_lossy().into_owned();
+        rt.reload_config(both_on).await.unwrap();
+        assert!(!rt.kws_is_active());
+        assert!(rt
+            .kws_last_error()
+            .as_deref()
+            .unwrap_or("")
+            .contains("KWS"));
+
+        // 4. Turning wake_word back off clears error cleanly
+        let mut off_cfg = rt.config_snapshot();
+        off_cfg.voice_input.wake_word.enabled = false;
+        rt.reload_config(off_cfg).await.unwrap();
+        assert!(!rt.kws_is_active());
+        assert!(rt.kws_last_error().is_none());
+
+        rt.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn memory_v2_sleep_consolidation_embedding_watcher_and_group_isolation_e2e() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let captured_requests = Arc::new(Mutex::new(Vec::<String>::new()));
+        let cap_clone = Arc::clone(&captured_requests);
+
+        tokio::spawn(async move {
+            for _ in 0..8 {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let cap = Arc::clone(&cap_clone);
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 32768];
+                    let n = socket.read(&mut buf).await.unwrap_or(0);
+                    let raw_req = String::from_utf8_lossy(&buf[..n]).into_owned();
+                    cap.lock().unwrap().push(raw_req.clone());
+
+                    let first_line = raw_req.lines().next().unwrap_or("");
+                    if first_line.contains("/v1/embeddings") {
+                        let body = json!({
+                            "data": [{"index": 0, "embedding": [0.8, 0.2, 0.0, 0.0]}]
+                        })
+                        .to_string();
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = socket.write_all(resp.as_bytes()).await;
+                    } else if raw_req.contains("\"stream\":false") {
+                        let cons_json = json!({
+                            "profile_updates": [
+                                {"slot_key": "current_focus", "content": "准备周五 Rust 分享会"}
+                            ],
+                            "new_memories": [
+                                {
+                                    "content": "主人周五要在团队做 Rust 内存安全分享，有点紧张但很期待",
+                                    "kind": "episode",
+                                    "emotion": "紧张",
+                                    "importance": 5,
+                                    "entities": ["Rust", "分享会"],
+                                    "tags": ["工作"]
+                                }
+                            ],
+                            "foresights": [
+                                {"action": "add", "content": "主人周五 Rust 分享会", "expires_days": 5}
+                            ],
+                            "diary_entry": {
+                                "title": "为分享会打气",
+                                "mood": "期待",
+                                "content": "主人说周五要做 Rust 分享会，虽然有点紧张但肯定没问题的喵。",
+                                "highlights": ["Rust分享会"]
+                            }
+                        })
+                        .to_string();
+                        let body = json!({
+                            "choices": [{"message": {"role": "assistant", "content": cons_json}}]
+                        })
+                        .to_string();
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = socket.write_all(resp.as_bytes()).await;
+                    } else {
+                        let body = concat!(
+                            "data: {\"choices\":[{\"delta\":{\"content\":\"<reply><segment mood=\\\"happy\\\" lang=\\\"zh-CN\\\"><display>加油喵！</display><tts>加油喵！</tts></segment></reply>\"}}]}\n\n",
+                            "data: [DONE]\n\n"
+                        );
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = socket.write_all(resp.as_bytes()).await;
+                    }
+                });
+            }
+        });
+
+        let rt = AppRuntime::start(RuntimeOptions::headless_in_memory())
+            .await
+            .unwrap();
+        let mut cfg = rt.config_snapshot();
+        cfg.llm.mode = "direct".to_string();
+        cfg.llm.direct.protocol = "openai_chat".to_string();
+        cfg.llm.direct.api_base = format!("http://{addr}/v1");
+        cfg.llm.direct.api_key = "test-key".to_string();
+        cfg.tts.enabled = false;
+        cfg.memory.enabled = true;
+        cfg.memory.sleep_consolidation.enabled = true;
+        cfg.memory.embedding.enabled = true;
+        cfg.memory.embedding.model = "mock-embed".to_string();
+        rt.reload_config(cfg.clone()).await.unwrap();
+
+        // 1. Owner turn -> logged to owner scope
+        let mut events = rt.subscribe();
+        let t1 = rt
+            .submit_chat("我周五要在团队做 Rust 分享会，有点紧张", "panel")
+            .unwrap();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while tokio::time::Instant::now() < deadline {
+            if let Ok(Ok(RuntimeEvent::TurnFinished { turn_id, .. })) =
+                tokio::time::timeout(Duration::from_millis(200), events.recv()).await
+            {
+                if turn_id == t1 {
+                    break;
+                }
+            }
+        }
+        assert_eq!(rt.memory().diagnostics().pending_consolidation_chats, 2);
+
+        // 2. Watcher turn -> strictly ephemeral, MUST NOT add to chat_history!
+        let t2 = rt
+            .submit_chat("屏幕看到用户在写 Rust 代码", "watcher")
+            .unwrap();
+        let deadline2 = tokio::time::Instant::now() + Duration::from_secs(5);
+        while tokio::time::Instant::now() < deadline2 {
+            if let Ok(Ok(RuntimeEvent::TurnFinished { turn_id, .. })) =
+                tokio::time::timeout(Duration::from_millis(200), events.recv()).await
+            {
+                if turn_id == t2 {
+                    break;
+                }
+            }
+        }
+        assert_eq!(rt.memory().diagnostics().pending_consolidation_chats, 2);
+
+        // 3. Trigger Sleep-time Consolidation -> verifies memory + profile + diary + foresight + dense embedding
+        let reports = memory_worker::trigger_consolidation_now(
+            rt.memory(),
+            &rt.config_snapshot(),
+            Some("owner"),
+            &rt.consolidation_running,
+            CancellationToken::new(),
+        )
+        .await
+        .expect("manual consolidation succeeds");
+        assert_eq!(reports.len(), 1);
+        assert_eq!(reports[0].memories_added, 1);
+        assert_eq!(reports[0].profile_updated, 1);
+        assert!(reports[0].diary_updated);
+        assert_eq!(reports[0].foresights_changed, 1);
+
+        let diag = rt.memory().diagnostics();
+        assert_eq!(diag.pending_consolidation_chats, 0);
+        assert_eq!(diag.diary_count, 1);
+        assert_eq!(diag.active_foresight_count, 1);
+        assert_eq!(diag.dense_embedded_count, 1);
+
+        // 4. QQ group scoped turn MUST NOT leak owner core profile / diary / foresight into LLM payload
+        let t3 = rt
+            .submit_chat_scoped(
+                "群里大家好，聊聊 Rust",
+                "onebot",
+                Vec::new(),
+                None,
+                MemoryScope::OneBotGroup("888888".into()),
+            )
+            .unwrap();
+        let deadline3 = tokio::time::Instant::now() + Duration::from_secs(5);
+        while tokio::time::Instant::now() < deadline3 {
+            if let Ok(Ok(RuntimeEvent::TurnFinished { turn_id, .. })) =
+                tokio::time::timeout(Duration::from_millis(200), events.recv()).await
+            {
+                if turn_id == t3 {
+                    break;
+                }
+            }
+        }
+        {
+            let reqs = captured_requests.lock().unwrap();
+            let group_req = reqs
+                .iter()
+                .rev()
+                .find(|r| r.contains("群里大家好"))
+                .expect("captured group chat request");
+            assert!(group_req.contains("888888"));
+            assert!(!group_req.contains("为分享会打气"));
+            assert!(!group_req.contains("主人周五 Rust 分享会"));
+            assert!(!group_req.contains("准备周五 Rust 分享会"));
+        }
 
         rt.shutdown().await;
     }

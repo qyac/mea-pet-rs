@@ -3,6 +3,8 @@
 //! Strictly UI-free: zero window, graphics, or WebView dependencies.
 
 pub mod envelope;
+pub mod hermes;
+pub mod openclaw;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
@@ -24,6 +26,89 @@ use url::Url;
 pub use envelope::{
     AgentEnvelope, SafeToolStatus, AGENT_LINK_VERSION, OUT_OF_TURN_STATUS_CAP,
 };
+pub use hermes::{HermesClient, HermesConfig};
+pub use openclaw::{
+    build_device_auth_payload_v3, OpenClawClient, OpenClawConfig, OpenClawDeviceIdentity,
+};
+
+/// Unified Agent backend handle supporting Agent Link v1, Hermes TUI Gateway, and OpenClaw v4.
+#[derive(Clone)]
+pub enum AgentBackend {
+    AgentLink(Arc<AgentLinkClient>),
+    Hermes(Arc<HermesClient>),
+    OpenClaw(Arc<OpenClawClient>),
+}
+
+impl AgentBackend {
+    pub fn kind(&self) -> &'static str {
+        match self {
+            AgentBackend::AgentLink(_) => "agent_link",
+            AgentBackend::Hermes(_) => "hermes",
+            AgentBackend::OpenClaw(_) => "openclaw",
+        }
+    }
+
+    pub fn state(&self) -> AgentConnectionState {
+        match self {
+            AgentBackend::AgentLink(c) => c.state(),
+            AgentBackend::Hermes(c) => c.state(),
+            AgentBackend::OpenClaw(c) => c.state(),
+        }
+    }
+
+    pub fn fatal_reason(&self) -> Option<String> {
+        match self {
+            AgentBackend::AgentLink(c) => c.fatal_reason(),
+            AgentBackend::Hermes(c) => c.fatal_reason(),
+            AgentBackend::OpenClaw(c) => c.fatal_reason(),
+        }
+    }
+
+    pub async fn wait_online(&self, timeout: Duration) -> Result<(), String> {
+        match self {
+            AgentBackend::AgentLink(c) => c.wait_online(timeout).await,
+            AgentBackend::Hermes(c) => c.wait_online(timeout).await,
+            AgentBackend::OpenClaw(c) => c.wait_online(timeout).await,
+        }
+    }
+
+    pub async fn submit_chat(
+        &self,
+        req: AgentChatSubmit,
+    ) -> Result<mpsc::Receiver<AgentTurnEvent>, String> {
+        match self {
+            AgentBackend::AgentLink(c) => c.submit_chat(req).await,
+            AgentBackend::Hermes(c) => c.submit_chat(req).await,
+            AgentBackend::OpenClaw(c) => c.submit_chat(req).await,
+        }
+    }
+
+    pub async fn cancel_chat(&self, turn_id: &str) {
+        match self {
+            AgentBackend::AgentLink(c) => c.cancel_chat(turn_id).await,
+            AgentBackend::Hermes(c) => c.cancel_chat(turn_id).await,
+            AgentBackend::OpenClaw(c) => c.cancel_chat(turn_id).await,
+        }
+    }
+
+    pub fn remote_session_id(&self) -> Option<String> {
+        match self {
+            AgentBackend::Hermes(c) => {
+                let s = c.remote_session_id();
+                (!s.is_empty()).then_some(s)
+            }
+            _ => None,
+        }
+    }
+
+    pub fn shutdown(&self) {
+        match self {
+            AgentBackend::AgentLink(c) => c.shutdown(),
+            AgentBackend::Hermes(c) => c.shutdown(),
+            AgentBackend::OpenClaw(c) => c.shutdown(),
+        }
+    }
+}
 
 const RECONNECT_INITIAL_MS: u64 = 250;
 const RECONNECT_MAX_MS: u64 = 5_000;
@@ -41,7 +126,7 @@ pub enum AgentConnectionState {
 }
 
 /// Validated Agent Link v1 client configuration.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct AgentLinkConfig {
     pub base_url: String,
     pub auth_token: String,
@@ -53,6 +138,22 @@ pub struct AgentLinkConfig {
     pub ca_file: String,
     pub timeout_seconds: u64,
     pub extensions: Map<String, Value>,
+}
+
+impl std::fmt::Debug for AgentLinkConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AgentLinkConfig")
+            .field("base_url", &self.base_url)
+            .field("auth_token", &if self.auth_token.is_empty() { "" } else { "***" })
+            .field("device_id", &self.device_id)
+            .field("session_id", &self.session_id)
+            .field("client_version", &self.client_version)
+            .field("allow_insecure_ws", &self.allow_insecure_ws)
+            .field("verify_tls", &self.verify_tls)
+            .field("ca_file", &self.ca_file)
+            .field("timeout_seconds", &self.timeout_seconds)
+            .finish()
+    }
 }
 
 impl AgentLinkConfig {
@@ -328,17 +429,20 @@ fn next_msg_id(prefix: &str) -> String {
     format!("{prefix}-{n}")
 }
 
-fn build_tls_connector(cfg: &AgentLinkConfig) -> Result<Option<Connector>, String> {
-    if !cfg.base_url.trim().starts_with("wss://") {
+pub(crate) fn build_ws_tls_connector(
+    base_url: &str,
+    verify_tls: bool,
+    ca_file: &str,
+) -> Result<Option<Connector>, String> {
+    if !base_url.trim().starts_with("wss://") {
         return Ok(None);
     }
-    if cfg.ca_file.is_empty() && cfg.verify_tls {
+    if ca_file.is_empty() && verify_tls {
         return Ok(None);
     }
     let mut roots = rustls::RootCertStore::empty();
-    if !cfg.ca_file.is_empty() {
-        let pem = fs::read(&cfg.ca_file)
-            .map_err(|e| format!("failed to read Agent Link CA file: {e}"))?;
+    if !ca_file.is_empty() {
+        let pem = fs::read(ca_file).map_err(|e| format!("failed to read Agent CA file: {e}"))?;
         let mut cursor = std::io::Cursor::new(pem);
         for cert in rustls_pemfile::certs(&mut cursor) {
             let der = cert.map_err(|e| format!("invalid CA cert PEM: {e}"))?;
@@ -355,6 +459,10 @@ fn build_tls_connector(cfg: &AgentLinkConfig) -> Result<Option<Connector>, Strin
     .with_root_certificates(roots)
     .with_no_client_auth();
     Ok(Some(Connector::Rustls(Arc::new(tls_cfg))))
+}
+
+fn build_tls_connector(cfg: &AgentLinkConfig) -> Result<Option<Connector>, String> {
+    build_ws_tls_connector(&cfg.base_url, cfg.verify_tls, &cfg.ca_file)
 }
 
 fn build_hello_envelope(cfg: &AgentLinkConfig, hello_id: &str) -> AgentEnvelope {

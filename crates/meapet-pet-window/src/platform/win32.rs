@@ -21,9 +21,10 @@ use std::sync::{Arc, RwLock};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
-    ClientToScreen, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDC, ReleaseDC,
-    ScreenToClient, SelectObject, AC_SRC_ALPHA, AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
-    BLENDFUNCTION, DIB_RGB_COLORS, HBITMAP, HDC, HGDIOBJ,
+    ClientToScreen, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject,
+    EnumDisplayMonitors, GetDC, GetMonitorInfoW, ReleaseDC, ScreenToClient, SelectObject,
+    AC_SRC_ALPHA, AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, DIB_RGB_COLORS,
+    HBITMAP, HDC, HGDIOBJ, HMONITOR, MONITORINFO,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
 use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
@@ -636,6 +637,40 @@ pub fn set_mouse_capture_for_winit(window: &Window, capture: bool) {
             ReleaseCapture();
         }
     }
+}
+
+/// Enumerates visible monitor work areas `(x, y, width, height)` excluding taskbars.
+pub fn monitor_work_areas() -> Vec<(i32, i32, u32, u32)> {
+    unsafe extern "system" fn enum_proc(
+        hmon: HMONITOR,
+        _hdc: HDC,
+        _rect: *mut RECT,
+        lparam: LPARAM,
+    ) -> i32 {
+        let list = &mut *(lparam as *mut Vec<(i32, i32, u32, u32)>);
+        let mut info: MONITORINFO = std::mem::zeroed();
+        info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+        if GetMonitorInfoW(hmon, &mut info) != 0 {
+            let r = info.rcWork;
+            let w = (r.right - r.left).max(0) as u32;
+            let h = (r.bottom - r.top).max(0) as u32;
+            if w > 0 && h > 0 {
+                list.push((r.left, r.top, w, h));
+            }
+        }
+        1
+    }
+
+    let mut areas: Vec<(i32, i32, u32, u32)> = Vec::new();
+    unsafe {
+        EnumDisplayMonitors(
+            ptr::null_mut(),
+            ptr::null(),
+            Some(enum_proc),
+            (&mut areas as *mut Vec<(i32, i32, u32, u32)>) as LPARAM,
+        );
+    }
+    areas
 }
 
 #[cfg(target_pointer_width = "64")]

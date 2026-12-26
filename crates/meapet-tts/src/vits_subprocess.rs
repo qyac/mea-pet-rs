@@ -1,7 +1,7 @@
 //! External persistent `vits_infer.py --serve` subprocess client over stdin/stdout NDJSON.
 //!
 //! Strictly follows `HANDOFF.md` §2.3: never rewrite PyTorch or multilingual G2P in Rust.
-//! Matches the exact wire protocol of `d:\githb\mea-pet-public\meapet\tools\vits_infer.py`:
+//! Matches the exact wire protocol of legacy `mea-pet-public` (`meapet/tools/vits_infer.py`):
 //! - Ready banner on stdout: `{"event":"ready","model":"..."}` (skips stray non-JSON lines)
 //! - Request line on stdin:  `{"id":"...","text":"...","output":"...","speaker":"...","noise_scale":...,"noise_scale_w":...,"length_scale":...}`
 //! - Response line on stdout: `{"id":"...","ok":true,"output":"..."}` or `{"id":"...","ok":false,"error":"..."}`
@@ -652,6 +652,69 @@ for raw in sys.stdin:
             .expect("post-timeout recovery");
         assert_eq!(res5.duration_ms, 250);
         assert!(client.worker_pid().is_some());
+
+        drop(client);
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn probe_checks_ready_banner_instead_of_just_files() {
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let script = std::env::temp_dir().join(format!("meapet_vits_no_ready_{ts}.py"));
+        std::fs::write(&script, "raise SystemExit(3)").unwrap();
+        let python = if cfg!(windows) { "python" } else { "python3" };
+        let status = VitsServeClient::probe(VitsSubprocessConfig::new(python, &script));
+        let _ = std::fs::remove_file(&script);
+        assert!(matches!(status, VitsStatus::StartupFailed { .. }));
+    }
+
+    #[test]
+    fn measures_float_wav_and_reports_warm_turn_failure() {
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let tmp_dir = std::env::temp_dir().join(format!("meapet_vits_float_{ts}"));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let script = tmp_dir.join("float_warm.py");
+        std::fs::write(
+            &script,
+            r#"
+import json, struct, sys
+print('{"event":"ready"}', flush=True)
+for i, line in enumerate(sys.stdin):
+    r = json.loads(line)
+    if i:
+        print(json.dumps(dict(id=r['id'], ok=False, error='remote failure')), flush=True)
+        continue
+    data = bytes(1600 * 4)
+    fmt = struct.pack('<HHIIHHH', 3, 1, 16000, 64000, 4, 32, 0)
+    payload = b'WAVEfmt ' + struct.pack('<I', len(fmt)) + fmt + b'fact' + struct.pack('<II', 4, 1600) + b'data' + struct.pack('<I', len(data)) + data
+    with open(r['output'], 'wb') as f:
+        f.write(b'RIFF' + struct.pack('<I', len(payload)) + payload)
+    print(json.dumps(dict(id=r['id'], ok=True, output=r['output'])), flush=True)
+"#,
+        )
+        .unwrap();
+
+        let python = if cfg!(windows) { "python" } else { "python3" };
+        let mut client = VitsServeClient::new(VitsSubprocessConfig::new(python, &script));
+        let wav1 = tmp_dir.join("turn1.wav");
+        let res1 = client
+            .synthesize_to_wav("hello", &wav1, &VitsSynthesisParams::default())
+            .expect("turn 1 float wav");
+        assert_eq!(res1.sample_rate, 16000);
+        assert_eq!(res1.num_samples, 1600);
+        assert_eq!(res1.duration_ms, 100);
+
+        let wav2 = tmp_dir.join("turn2.wav");
+        let err = client
+            .synthesize_to_wav("second", &wav2, &VitsSynthesisParams::default())
+            .unwrap_err();
+        assert!(matches!(err.to_status(), VitsStatus::SynthesisFailed { .. }));
 
         drop(client);
         let _ = std::fs::remove_dir_all(&tmp_dir);

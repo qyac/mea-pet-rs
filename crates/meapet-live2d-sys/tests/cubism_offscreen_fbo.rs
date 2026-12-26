@@ -3,7 +3,7 @@
 //! Real Win32 WGL offscreen FBO integration test for `meapet-live2d-sys`.
 //!
 //! Verifies end-to-end Cubism Native 5-r.5 FFI:
-//! 1. `init` -> `gl_init` -> `load("d:\\githb\\mea-pet-public\\live2d\\model\\mea_live2d\\mea.model3.json")`
+//! 1. `init` -> `gl_init` -> `load(<MEAPET_LIVE2D_MODEL_PATH>)`
 //! 2. `canvas_pixels()` returns exact `(5000.0, 7000.0)`
 //! 3. `resize`, `set_auto_blink`, `set_auto_breath`, `set_param`, `start_motion`, `update_and_draw`
 //! 4. Transparent RGBA8 FBO readback confirms:
@@ -195,7 +195,10 @@ impl Drop for OffscreenWglContext {
 
 #[test]
 fn offscreen_fbo_loads_mea_model_and_renders_valid_premultiplied_alpha() {
-    let model_path = Path::new(r"d:\githb\mea-pet-public\live2d\model\mea_live2d\mea.model3.json");
+    let Ok(raw_model_path) = std::env::var("MEAPET_LIVE2D_MODEL_PATH") else {
+        return;
+    };
+    let model_path = Path::new(&raw_model_path);
     assert!(
         model_path.exists(),
         "Expected local test model at {}",

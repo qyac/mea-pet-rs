@@ -103,6 +103,7 @@ fn live_pet_window_ipc_roundtrip_chinese_utf8_and_sub_10ms_latency() {
                     text: chinese_msg.clone(),
                     motion_group: Some("Idle".to_string()),
                     motion_index: Some(0),
+                    attachments: Vec::new(),
                 },
                 Duration::from_secs(2),
             )

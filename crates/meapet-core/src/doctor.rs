@@ -1,12 +1,15 @@
 //! Aggregated honest `--doctor --doctor-format json` diagnostics across all subsystems.
 //!
-//! Strictly distinguishes `ready`, `missing_*`, and `failed` states without leaking secrets
-//! or producing fake greens (`HANDOFF.md` §1 & §5).
+//! Strictly distinguishes `ready`, `missing_*`, `blocked`, and `failed` states without leaking
+//! secrets or producing fake greens (`HANDOFF.md` §1 & §5).
 
 use meapet_audio::AudioDiagnostics;
 use meapet_memory::MemoryDiagnostics;
+use meapet_onebot::OneBotDoctorStatus;
 use meapet_protocol::FrontendCapabilities;
 use meapet_tts::TtsDoctorReport;
+use meapet_vision::{VisionDoctorStatus, WatcherStatus};
+use meapet_voice::VoiceDoctorReport;
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -63,5 +66,9 @@ pub struct DoctorReport {
     pub companion_mcp: McpDoctorStatus,
     pub tts: TtsDoctorReport,
     pub audio: AudioDiagnostics,
+    pub vision: VisionDoctorStatus,
+    pub watcher: WatcherStatus,
+    pub voice: VoiceDoctorReport,
+    pub onebot: OneBotDoctorStatus,
     pub capabilities: FrontendCapabilities,
 }

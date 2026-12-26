@@ -16,8 +16,8 @@ pub use ipc::{
     IpcError, IpcServer, PingReply,
 };
 pub use messages::{
-    decode_frame, encode_frame, read_frame, unix_nanos_now, IpcMessage, PanelCommand, PanelToPet,
-    PetSnapshot, PetToPanel, ProtocolError, MAX_IPC_FRAME_BYTES,
+    decode_frame, encode_frame, read_frame, unix_nanos_now, ChatAttachment, IpcMessage,
+    PanelCommand, PanelToPet, PetSnapshot, PetToPanel, ProtocolError, MAX_IPC_FRAME_BYTES,
 };
 pub use segment::{
     canonical_tts_language, normalize_voice_language, CompanionState, ConversationKey,
