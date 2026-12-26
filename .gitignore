@@ -32,6 +32,10 @@ live2d/model/
 models/
 vits_models/
 audio_cache/
+voice_cache/
+voice_asr/
+addons/
+interaction_voices/
 
 # Third-party proprietary SDKs (kept out of repo)
 third_party/CubismSdkForNative/
@@ -44,9 +48,11 @@ third_party/CubismSdkForNative/
 *.sqlite3
 *.sqlite-*
 
-# Local user configs, secrets & logs
+# Local user configs, window states, secrets & logs
 config.json
 config.v1.bak.json
+pet_window_state.json
+wizard_window_state.json
 logs/
 *.log
 .env
