@@ -9,10 +9,11 @@
 //! (for `meapet-layer-shell` on wlroots/niri).
 
 use std::fmt;
+use std::io::Cursor;
 use std::path::Path;
 
 use image::imageops::FilterType;
-use image::{ImageReader, RgbaImage};
+use image::{DynamicImage, ImageReader, RgbaImage};
 use serde::Serialize;
 
 /// Errors that can occur when loading or converting a sprite surface.
@@ -129,6 +130,42 @@ impl PremultipliedFrame {
             message: err.to_string(),
         })?;
 
+        Self::from_dynamic_image(dynamic, scale, explicit_width, explicit_height)
+    }
+
+    /// Loads a PNG or WebP sprite from in-memory bytes, preserving aspect ratio when only one of
+    /// `explicit_width` or `explicit_height` is provided.
+    pub fn load_from_bytes_with_dims(
+        bytes: &[u8],
+        label: &str,
+        scale: f32,
+        explicit_width: Option<u32>,
+        explicit_height: Option<u32>,
+    ) -> Result<Self, SurfaceError> {
+        if !scale.is_finite() || scale <= 0.0 {
+            return Err(SurfaceError::InvalidScale(scale));
+        }
+
+        let reader = ImageReader::new(Cursor::new(bytes))
+            .with_guessed_format()
+            .map_err(|source| SurfaceError::Io {
+                path: label.to_string(),
+                source,
+            })?;
+        let dynamic = reader.decode().map_err(|err| SurfaceError::Decode {
+            path: label.to_string(),
+            message: err.to_string(),
+        })?;
+
+        Self::from_dynamic_image(dynamic, scale, explicit_width, explicit_height)
+    }
+
+    fn from_dynamic_image(
+        dynamic: DynamicImage,
+        scale: f32,
+        explicit_width: Option<u32>,
+        explicit_height: Option<u32>,
+    ) -> Result<Self, SurfaceError> {
         let rgba = dynamic.to_rgba8();
         let (src_w, src_h) = rgba.dimensions();
         if src_w == 0 || src_h == 0 {
@@ -495,5 +532,29 @@ mod tests {
         }
 
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn load_from_bytes_with_dims_decodes_and_scales_png() {
+        let mut img = RgbaImage::new(8, 4);
+        for px in img.pixels_mut() {
+            *px = image::Rgba([255, 180, 200, 255]);
+        }
+        let mut png_bytes = Vec::new();
+        DynamicImage::ImageRgba8(img)
+            .write_to(&mut Cursor::new(&mut png_bytes), image::ImageFormat::Png)
+            .expect("encode png");
+
+        let frame = PremultipliedFrame::load_from_bytes_with_dims(
+            &png_bytes,
+            "<embedded>",
+            1.0,
+            Some(16),
+            None,
+        )
+        .expect("decode embedded png");
+        assert_eq!((frame.width, frame.height), (16, 8));
+        assert_eq!(frame.straight_rgba.len(), 16 * 8 * 4);
+        assert_eq!(frame.straight_rgba[3], 255);
     }
 }

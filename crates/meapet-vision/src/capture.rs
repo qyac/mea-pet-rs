@@ -140,39 +140,54 @@ mod win32_capture {
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         EnumWindows, GetSystemMetrics, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
-        IsWindowVisible, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
+        IsIconic, IsWindowVisible, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
         SM_YVIRTUALSCREEN,
     };
 
     use super::{CaptureError, CaptureRegion, CaptureScope, CapturedImage};
 
-    pub fn capture_in_memory(scope: &CaptureScope) -> Result<CapturedImage, CaptureError> {
-        let region = match scope {
-            CaptureScope::FullScreen => unsafe {
-                let x = GetSystemMetrics(SM_XVIRTUALSCREEN);
-                let y = GetSystemMetrics(SM_YVIRTUALSCREEN);
-                let w = GetSystemMetrics(SM_CXVIRTUALSCREEN);
-                let h = GetSystemMetrics(SM_CYVIRTUALSCREEN);
-                if w <= 0 || h <= 0 {
-                    return Err(CaptureError::Unavailable("无法读取桌面虚拟屏幕尺寸。".to_string()));
-                }
-                CaptureRegion {
-                    x,
-                    y,
-                    width: w as u32,
-                    height: h as u32,
-                }
-            },
-            CaptureScope::Region { region } => *region,
-            CaptureScope::Application { application } => find_window_region(application)?,
-        };
+    const PW_RENDERFULLCONTENT: u32 = 0x0000_0002;
 
-        capture_region_gdi(region)
+    #[link(name = "user32")]
+    extern "system" {
+        fn PrintWindow(hwnd: HWND, hdc_blt: windows_sys::Win32::Graphics::Gdi::HDC, n_flags: u32)
+            -> BOOL;
+    }
+
+    pub fn capture_in_memory(scope: &CaptureScope) -> Result<CapturedImage, CaptureError> {
+        match scope {
+            CaptureScope::FullScreen => {
+                let region = unsafe {
+                    let x = GetSystemMetrics(SM_XVIRTUALSCREEN);
+                    let y = GetSystemMetrics(SM_YVIRTUALSCREEN);
+                    let w = GetSystemMetrics(SM_CXVIRTUALSCREEN);
+                    let h = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+                    if w <= 0 || h <= 0 {
+                        return Err(CaptureError::Unavailable(
+                            "无法读取桌面虚拟屏幕尺寸。".to_string(),
+                        ));
+                    }
+                    CaptureRegion {
+                        x,
+                        y,
+                        width: w as u32,
+                        height: h as u32,
+                    }
+                };
+                capture_region_gdi(region)
+            }
+            CaptureScope::Region { region } => capture_region_gdi(*region),
+            CaptureScope::Application { application } => {
+                let (hwnd, region) = find_window_target(application)?;
+                capture_window_gdi(hwnd, region.width, region.height)
+            }
+        }
     }
 
     struct EnumState {
         needle_lower: String,
-        found: Option<CaptureRegion>,
+        found: Option<(HWND, CaptureRegion)>,
+        matched_minimized: bool,
     }
 
     unsafe extern "system" fn enum_windows_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
@@ -191,17 +206,24 @@ mod win32_capture {
         }
         let title = String::from_utf16_lossy(&buf[..copied as usize]).to_ascii_lowercase();
         if title.contains(&state.needle_lower) {
+            if IsIconic(hwnd) != 0 {
+                state.matched_minimized = true;
+                return 1;
+            }
             let mut rect: RECT = std::mem::zeroed();
             if GetWindowRect(hwnd, &mut rect) != 0 {
                 let w = rect.right - rect.left;
                 let h = rect.bottom - rect.top;
                 if w > 0 && h > 0 {
-                    state.found = Some(CaptureRegion {
-                        x: rect.left,
-                        y: rect.top,
-                        width: w as u32,
-                        height: h as u32,
-                    });
+                    state.found = Some((
+                        hwnd,
+                        CaptureRegion {
+                            x: rect.left,
+                            y: rect.top,
+                            width: w as u32,
+                            height: h as u32,
+                        },
+                    ));
                     return 0; // stop enumeration
                 }
             }
@@ -209,7 +231,7 @@ mod win32_capture {
         1
     }
 
-    fn find_window_region(application: &str) -> Result<CaptureRegion, CaptureError> {
+    fn find_window_target(application: &str) -> Result<(HWND, CaptureRegion), CaptureError> {
         let needle = application.trim().to_ascii_lowercase();
         if needle.is_empty() {
             return Err(CaptureError::Failed(
@@ -219,13 +241,114 @@ mod win32_capture {
         let mut state = EnumState {
             needle_lower: needle,
             found: None,
+            matched_minimized: false,
         };
         unsafe {
             EnumWindows(Some(enum_windows_cb), (&mut state as *mut EnumState) as LPARAM);
         }
-        state.found.ok_or_else(|| {
-            CaptureError::WindowNotFound(format!("未找到匹配应用「{application}」的可见窗口。"))
-        })
+        if let Some(target) = state.found {
+            Ok(target)
+        } else if state.matched_minimized {
+            Err(CaptureError::WindowNotFound(format!(
+                "匹配应用「{application}」的窗口当前处于最小化状态，请先还原窗口后再截取。"
+            )))
+        } else {
+            Err(CaptureError::WindowNotFound(format!(
+                "未找到匹配应用「{application}」的可见窗口。"
+            )))
+        }
+    }
+
+    /// Captures strictly the target HWND via `PrintWindow` so overlaying private windows
+    /// (password managers, chat windows, etc.) are NEVER captured from the composite desktop.
+    fn capture_window_gdi(hwnd: HWND, width: u32, height: u32) -> Result<CapturedImage, CaptureError> {
+        let w = width.min(8192);
+        let h = height.min(8192);
+        if w == 0 || h == 0 {
+            return Err(CaptureError::Failed("窗口尺寸必须大于 0。".to_string()));
+        }
+
+        unsafe {
+            let screen_dc = GetDC(ptr::null_mut());
+            if screen_dc.is_null() {
+                return Err(CaptureError::Unavailable("无法获取桌面设备上下文。".to_string()));
+            }
+            let mem_dc = CreateCompatibleDC(screen_dc);
+            if mem_dc.is_null() {
+                ReleaseDC(ptr::null_mut(), screen_dc);
+                return Err(CaptureError::Failed("CreateCompatibleDC 失败。".to_string()));
+            }
+            let bmp = CreateCompatibleBitmap(screen_dc, w as i32, h as i32);
+            if bmp.is_null() {
+                DeleteDC(mem_dc);
+                ReleaseDC(ptr::null_mut(), screen_dc);
+                return Err(CaptureError::Failed("CreateCompatibleBitmap 失败。".to_string()));
+            }
+            let old = SelectObject(mem_dc, bmp);
+            let mut printed = PrintWindow(hwnd, mem_dc, PW_RENDERFULLCONTENT);
+            if printed == 0 {
+                printed = PrintWindow(hwnd, mem_dc, 0);
+            }
+            if printed == 0 {
+                SelectObject(mem_dc, old);
+                DeleteObject(bmp);
+                DeleteDC(mem_dc);
+                ReleaseDC(ptr::null_mut(), screen_dc);
+                return Err(CaptureError::Failed(
+                    "PrintWindow 单窗口截取失败（已拒绝回退桌面截屏以防泄露上层隐私窗口）。"
+                        .to_string(),
+                ));
+            }
+
+            let res = read_bitmap_to_rgba(mem_dc, bmp, w, h);
+            SelectObject(mem_dc, old);
+            DeleteObject(bmp);
+            DeleteDC(mem_dc);
+            ReleaseDC(ptr::null_mut(), screen_dc);
+            res
+        }
+    }
+
+    unsafe fn read_bitmap_to_rgba(
+        mem_dc: windows_sys::Win32::Graphics::Gdi::HDC,
+        bmp: windows_sys::Win32::Graphics::Gdi::HBITMAP,
+        w: u32,
+        h: u32,
+    ) -> Result<CapturedImage, CaptureError> {
+        let mut bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: w as i32,
+                biHeight: -(h as i32), // top-down
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB,
+                biSizeImage: 0,
+                biXPelsPerMeter: 0,
+                biYPelsPerMeter: 0,
+                biClrUsed: 0,
+                biClrImportant: 0,
+            },
+            bmiColors: [std::mem::zeroed()],
+        };
+        let mut bgra = vec![0u8; (w as usize) * (h as usize) * 4];
+        let scanlines = GetDIBits(
+            mem_dc,
+            bmp,
+            0,
+            h,
+            bgra.as_mut_ptr().cast(),
+            &mut bmi,
+            DIB_RGB_COLORS,
+        );
+        if scanlines == 0 {
+            return Err(CaptureError::Failed("GetDIBits 读取像素失败。".to_string()));
+        }
+        for px in bgra.chunks_exact_mut(4) {
+            px.swap(0, 2);
+            px[3] = 255;
+        }
+        CapturedImage::from_rgba8(w, h, &bgra)
     }
 
     fn capture_region_gdi(region: CaptureRegion) -> Result<CapturedImage, CaptureError> {
@@ -271,48 +394,12 @@ mod win32_capture {
                 return Err(CaptureError::Failed("BitBlt 内存截屏失败。".to_string()));
             }
 
-            let mut bmi = BITMAPINFO {
-                bmiHeader: BITMAPINFOHEADER {
-                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                    biWidth: w as i32,
-                    biHeight: -(h as i32), // top-down
-                    biPlanes: 1,
-                    biBitCount: 32,
-                    biCompression: BI_RGB,
-                    biSizeImage: 0,
-                    biXPelsPerMeter: 0,
-                    biYPelsPerMeter: 0,
-                    biClrUsed: 0,
-                    biClrImportant: 0,
-                },
-                bmiColors: [std::mem::zeroed()],
-            };
-            let mut bgra = vec![0u8; (w as usize) * (h as usize) * 4];
-            let scanlines = GetDIBits(
-                mem_dc,
-                bmp,
-                0,
-                h,
-                bgra.as_mut_ptr().cast(),
-                &mut bmi,
-                DIB_RGB_COLORS,
-            );
-
+            let res = read_bitmap_to_rgba(mem_dc, bmp, w, h);
             SelectObject(mem_dc, old);
             DeleteObject(bmp);
             DeleteDC(mem_dc);
             ReleaseDC(ptr::null_mut(), screen_dc);
-
-            if scanlines == 0 {
-                return Err(CaptureError::Failed("GetDIBits 读取像素失败。".to_string()));
-            }
-
-            // Convert BGRA -> opaque RGBA in-place
-            for px in bgra.chunks_exact_mut(4) {
-                px.swap(0, 2);
-                px[3] = 255;
-            }
-            CapturedImage::from_rgba8(w, h, &bgra)
+            res
         }
     }
 

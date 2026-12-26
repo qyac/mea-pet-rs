@@ -4,8 +4,24 @@
 use std::collections::HashSet;
 use std::net::IpAddr;
 
-use meapet_config::OneBotConfig;
+use meapet_config::{is_env_placeholder, resolve_env, OneBotConfig};
 use url::Url;
+
+/// Resolves a OneBot token field through `meapet_config::resolve_env` in fail-closed mode:
+/// if a `$ENV_VAR` / `${ENV_VAR}` placeholder is configured but resolves to empty, returns `Err`.
+pub fn resolve_onebot_token(label: &str, raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(String::new());
+    }
+    let resolved = resolve_env(trimmed);
+    if is_env_placeholder(trimmed) && resolved.is_empty() {
+        return Err(format!(
+            "{label} 引用的环境变量 '{trimmed}' 未设置，拒绝以空令牌或字面量占位符启动。"
+        ));
+    }
+    Ok(resolved)
+}
 
 /// Exact 17 allowed Hub actions (read-only + message sending).
 /// Admin/moderation actions (kick, ban, whole-ban, set_card, etc.) are strictly rejected (`retcode = 103`).
@@ -101,15 +117,72 @@ pub fn validate_onebot_config(cfg: &OneBotConfig) -> Vec<String> {
         issues.push("已启用 http_post 接收事件，但未启用 http_api（或 WS），将无法发送回复。".to_string());
     }
 
-    // Fail-closed non-loopback checks
-    if cfg.reverse_ws.enabled && !is_loopback_bind(&cfg.reverse_ws.host) && !cfg.reverse_ws.allow_insecure_remote {
-        issues.push("onebot.reverse_ws 监听非回环地址需显式开启 allow_insecure_remote。".to_string());
+    // Fail-closed $ENV_VAR resolution for all 6 token fields (never accept literal "$VAR")
+    let mut check_token = |enabled: bool, label: &str, raw: &str| -> String {
+        if !enabled {
+            return String::new();
+        }
+        match resolve_onebot_token(label, raw) {
+            Ok(tok) => tok,
+            Err(err) => {
+                issues.push(err);
+                String::new()
+            }
+        }
+    };
+    let _ = check_token(
+        cfg.forward_ws.enabled,
+        "onebot.forward_ws.access_token",
+        &cfg.forward_ws.access_token,
+    );
+    let rev_tok = check_token(
+        cfg.reverse_ws.enabled,
+        "onebot.reverse_ws.access_token",
+        &cfg.reverse_ws.access_token,
+    );
+    let _ = check_token(
+        cfg.http_api.enabled,
+        "onebot.http_api.access_token",
+        &cfg.http_api.access_token,
+    );
+    let post_tok = check_token(
+        cfg.http_post.enabled,
+        "onebot.http_post.access_token",
+        &cfg.http_post.access_token,
+    );
+    let hub_tok = check_token(
+        cfg.hub.enabled,
+        "onebot.hub.access_token",
+        &cfg.hub.access_token,
+    );
+    if cfg.hub.enabled && !cfg.hub.push_token.trim().is_empty() {
+        let _ = check_token(true, "onebot.hub.push_token", &cfg.hub.push_token);
     }
-    if cfg.http_post.enabled && !is_loopback_bind(&cfg.http_post.host) && !cfg.http_post.allow_insecure_remote {
-        issues.push("onebot.http_post 监听非回环地址需显式开启 allow_insecure_remote。".to_string());
+
+    // Fail-closed non-loopback checks + mandatory non-empty token when remote access is allowed
+    if cfg.reverse_ws.enabled {
+        let remote = !is_loopback_bind(&cfg.reverse_ws.host);
+        if remote && !cfg.reverse_ws.allow_insecure_remote {
+            issues.push("onebot.reverse_ws 监听非回环地址需显式开启 allow_insecure_remote。".to_string());
+        } else if (remote || cfg.reverse_ws.allow_insecure_remote) && rev_tok.is_empty() {
+            issues.push("onebot.reverse_ws 开启 allow_insecure_remote 或监听非回环地址时必须配置非空 access_token。".to_string());
+        }
     }
-    if cfg.hub.enabled && !is_loopback_bind(&cfg.hub.host) && !cfg.hub.allow_insecure_remote {
-        issues.push("onebot.hub 监听非回环地址需显式开启 allow_insecure_remote。".to_string());
+    if cfg.http_post.enabled {
+        let remote = !is_loopback_bind(&cfg.http_post.host);
+        if remote && !cfg.http_post.allow_insecure_remote {
+            issues.push("onebot.http_post 监听非回环地址需显式开启 allow_insecure_remote。".to_string());
+        } else if (remote || cfg.http_post.allow_insecure_remote) && post_tok.is_empty() {
+            issues.push("onebot.http_post 开启 allow_insecure_remote 或监听非回环地址时必须配置非空 access_token。".to_string());
+        }
+    }
+    if cfg.hub.enabled {
+        let remote = !is_loopback_bind(&cfg.hub.host);
+        if remote && !cfg.hub.allow_insecure_remote {
+            issues.push("onebot.hub 监听非回环地址需显式开启 allow_insecure_remote。".to_string());
+        } else if (remote || cfg.hub.allow_insecure_remote) && hub_tok.is_empty() {
+            issues.push("onebot.hub 开启 allow_insecure_remote 或监听非回环地址时必须配置非空 access_token。".to_string());
+        }
     }
     if cfg.hub.enabled {
         for raw_url in &cfg.hub.push_urls {

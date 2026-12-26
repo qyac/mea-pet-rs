@@ -51,6 +51,9 @@ use crate::renderer::{HitTestProbeReport, NativeWindowInfo, PetRenderer, WindowE
 pub struct PetWindowConfig {
     /// Path to an external alpha PNG or WebP sprite (standalone or fallback when `--live2d` fails).
     pub sprite_path: Option<PathBuf>,
+    /// Optional in-memory PNG/WebP sprite bytes used when no external `sprite_path` is provided
+    /// (also serves as a zero-disk fallback if Live2D initialization fails).
+    pub sprite_bytes: Option<Vec<u8>>,
     /// Optional path to an external Live2D `.model3.json` (requires `--features live2d`).
     pub live2d_model_path: Option<PathBuf>,
     /// Target Live2D animation FPS (clamped to `1..=120`, default `60`).
@@ -104,6 +107,36 @@ impl PetWindowConfig {
     pub fn new(sprite_path: PathBuf) -> Self {
         Self {
             sprite_path: Some(sprite_path),
+            sprite_bytes: None,
+            live2d_model_path: None,
+            fps: 60,
+            motion: None,
+            expression: None,
+            scale: 1.0,
+            size_factor: 1.0,
+            live2d_viewport_scale: 1.0,
+            live2d_offset: [0.0, 0.0],
+            initial_standby_click_through: false,
+            width: None,
+            height: None,
+            alpha_threshold: DEFAULT_ALPHA_THRESHOLD,
+            initial_position: None,
+            drag_threshold_px: 5.0,
+            skip_taskbar: true,
+            clip_visual_alpha: false,
+            metrics_after_ms: None,
+            exit_after_metrics: false,
+            right_click_quits: false,
+            ipc_enabled: true,
+            ipc_endpoint: None,
+            panel_bin: None,
+        }
+    }
+
+    pub fn new_embedded_sprite(sprite_bytes: Vec<u8>) -> Self {
+        Self {
+            sprite_path: None,
+            sprite_bytes: Some(sprite_bytes),
             live2d_model_path: None,
             fps: 60,
             motion: None,
@@ -132,6 +165,7 @@ impl PetWindowConfig {
     pub fn new_live2d(model_path: PathBuf, fallback_sprite: Option<PathBuf>) -> Self {
         Self {
             sprite_path: fallback_sprite,
+            sprite_bytes: None,
             live2d_model_path: Some(model_path),
             fps: 60,
             motion: None,
@@ -155,6 +189,10 @@ impl PetWindowConfig {
             ipc_endpoint: None,
             panel_bin: None,
         }
+    }
+
+    pub fn has_static_sprite(&self) -> bool {
+        self.sprite_path.is_some() || self.sprite_bytes.is_some()
     }
 }
 
@@ -185,10 +223,48 @@ pub struct Gate1MetricsReport {
     pub budget_idle_cpu_under_2pct: bool,
 }
 
+enum StaticSpriteSource {
+    Path(PathBuf),
+    Embedded { label: String, bytes: Vec<u8> },
+}
+
+impl StaticSpriteSource {
+    fn display_label(&self) -> String {
+        match self {
+            Self::Path(p) => p.display().to_string(),
+            Self::Embedded { label, .. } => label.clone(),
+        }
+    }
+
+    fn load_frame(
+        &self,
+        scale: f32,
+        explicit_width: Option<u32>,
+        explicit_height: Option<u32>,
+    ) -> Result<PremultipliedFrame, WindowError> {
+        let frame = match self {
+            Self::Path(path) => PremultipliedFrame::load_from_path_with_dims(
+                path,
+                scale,
+                explicit_width,
+                explicit_height,
+            )?,
+            Self::Embedded { label, bytes } => PremultipliedFrame::load_from_bytes_with_dims(
+                bytes,
+                label,
+                scale,
+                explicit_width,
+                explicit_height,
+            )?,
+        };
+        Ok(frame)
+    }
+}
+
 enum RenderSource {
     Static {
         frame: PremultipliedFrame,
-        sprite_path: PathBuf,
+        sprite_source: StaticSpriteSource,
         fallback_reason: Option<String>,
     },
     #[cfg(feature = "live2d")]
@@ -310,6 +386,9 @@ pub type IpcCommandHook =
 pub type GeometryChangedHook = Arc<dyn Fn(i32, i32, u32, u32) + Send + Sync>;
 pub type PetEventHook = Arc<dyn Fn(PetEvent) + Send + Sync>;
 pub type StandbyChangedHook = Arc<dyn Fn(bool) + Send + Sync>;
+/// Notified once the initial render source is loaded:
+/// `(render_mode, used_embedded_fallback, live2d_fallback_reason)`.
+pub type RenderSourceReadyHook = Arc<dyn Fn(&str, bool, Option<&str>) + Send + Sync>;
 
 /// Optional host hooks enabling `meapet-desktop` to integrate `AppRuntime`, system tray, and floating bubbles
 /// directly with `meapet-pet-window`.
@@ -326,6 +405,8 @@ pub struct PetWindowHooks {
     pub on_pet_event: Option<PetEventHook>,
     /// Notified whenever standby click-through state toggles.
     pub on_standby_changed: Option<StandbyChangedHook>,
+    /// Notified once the initial render source (Live2D, external sprite, or embedded fallback) is ready.
+    pub on_render_source_ready: Option<RenderSourceReadyHook>,
 }
 
 enum PetUserEvent {
@@ -350,6 +431,7 @@ pub fn run_pet_window_with_hooks(
     hooks: Option<PetWindowHooks>,
 ) -> Result<(), WindowError> {
     let start_time = Instant::now();
+    let initial_size_factor = config.size_factor.clamp(0.3, 3.0);
     let mut fallback_reason: Option<String> = None;
 
     #[cfg(feature = "live2d")]
@@ -357,9 +439,14 @@ pub fn run_pet_window_with_hooks(
         config.live2d_model_path
     {
         let need_straight_rgba = cfg!(target_os = "linux");
+        let live2d_scale = if config.width.is_none() && config.height.is_none() {
+            config.scale * initial_size_factor
+        } else {
+            config.scale
+        };
         match Live2dSession::new(
             model_path,
-            config.scale,
+            live2d_scale,
             config.width,
             config.height,
             config.fps,
@@ -373,7 +460,7 @@ pub fn run_pet_window_with_hooks(
                 if let Err(err) = session.render_frame(1.0 / 60.0, None) {
                     let msg = format!("initial Live2D frame failed: {err}");
                     eprintln!("[pet-window] live2d_load_failed: {msg}");
-                    if config.sprite_path.is_some() {
+                    if config.has_static_sprite() {
                         fallback_reason = Some(msg);
                         None
                     } else {
@@ -386,7 +473,7 @@ pub fn run_pet_window_with_hooks(
             Err(err) => {
                 let msg = err.to_string();
                 eprintln!("[pet-window] live2d_load_failed: {msg}");
-                if config.sprite_path.is_some() {
+                if config.has_static_sprite() {
                     fallback_reason = Some(msg);
                     None
                 } else {
@@ -403,15 +490,14 @@ pub fn run_pet_window_with_hooks(
         let msg = "Live2D support is disabled in this build (rebuild with --features live2d)"
             .to_string();
         eprintln!("[pet-window] live2d_load_failed: {msg}");
-        if config.sprite_path.is_some() {
+        if config.has_static_sprite() {
             fallback_reason = Some(msg);
         } else {
             return Err(WindowError::Platform(msg));
         }
     }
 
-    #[cfg_attr(not(feature = "live2d"), allow(unused_mut))]
-    let (mut source, initial_size, hit_mask, alpha_stats) = {
+    let loaded = {
         #[cfg(feature = "live2d")]
         if let Some(session) = live2d_attempt {
             let (w, h) = session.dimensions();
@@ -430,27 +516,62 @@ pub fn run_pet_window_with_hooks(
             let fps = config.fps.clamp(1, 120);
             let interval = Duration::from_secs_f64(1.0 / f64::from(fps));
             let now = Instant::now();
-            (
-                RenderSource::Live2d {
+            let base_w = config
+                .width
+                .unwrap_or_else(|| ((w as f32) / initial_size_factor).round().max(16.0) as u32);
+            LoadedRenderSource {
+                source: RenderSource::Live2d {
                     session: Box::new(session),
                     frame_interval: interval,
                     next_frame_at: now + interval,
                     last_tick_at: now,
                     hit_mask_counter: 0,
                 },
-                (w, h),
+                initial_size: (w, h),
+                unscaled_base_width: base_w,
                 hit_mask,
                 alpha_stats,
-            )
+            }
         } else {
-            load_static_source(&config, fallback_reason)?
+            load_static_source(&config, fallback_reason, initial_size_factor)?
         }
 
         #[cfg(not(feature = "live2d"))]
         {
-            load_static_source(&config, fallback_reason)?
+            load_static_source(&config, fallback_reason, initial_size_factor)?
         }
     };
+    #[cfg_attr(not(feature = "live2d"), allow(unused_mut))]
+    let LoadedRenderSource {
+        mut source,
+        initial_size,
+        unscaled_base_width,
+        hit_mask,
+        alpha_stats,
+    } = loaded;
+
+    if let Some(cb) = hooks
+        .as_ref()
+        .and_then(|h| h.on_render_source_ready.as_ref())
+    {
+        match &source {
+            #[cfg(feature = "live2d")]
+            RenderSource::Live2d { .. } => cb("live2d", false, None),
+            RenderSource::Static {
+                sprite_source,
+                fallback_reason,
+                ..
+            } => {
+                let mode = if fallback_reason.is_some() {
+                    "sprite_fallback"
+                } else {
+                    "sprite"
+                };
+                let used_embedded = matches!(sprite_source, StaticSpriteSource::Embedded { .. });
+                cb(mode, used_embedded, fallback_reason.as_deref());
+            }
+        }
+    }
 
     let hit_mask_rect_count = hit_mask.to_rects().len();
 
@@ -547,7 +668,6 @@ pub fn run_pet_window_with_hooks(
     let on_pet_event = hooks.as_ref().and_then(|h| h.on_pet_event.clone());
     let on_standby_changed = hooks.as_ref().and_then(|h| h.on_standby_changed.clone());
     let initial_standby = config.initial_standby_click_through;
-    let initial_size_factor = config.size_factor.clamp(0.3, 3.0);
     let initial_l2d_scale = config.live2d_viewport_scale.clamp(0.3, 3.0);
     let initial_l2d_offset = [
         config.live2d_offset[0].clamp(-1.0, 1.0),
@@ -566,7 +686,7 @@ pub fn run_pet_window_with_hooks(
         proxy: event_loop.create_proxy(),
         config,
         source,
-        base_window_size: initial_size,
+        unscaled_base_width,
         window_size: initial_size,
         size_factor: initial_size_factor,
         live2d_scale: initial_l2d_scale,
@@ -618,25 +738,81 @@ pub fn run_pet_window_with_hooks(
     Ok(())
 }
 
+const DEFAULT_EMBEDDED_FALLBACK_WIDTH_PX: u32 = 240;
+
+fn scaled_static_width(unscaled_base_width: u32, size_factor: f32) -> u32 {
+    ((unscaled_base_width.max(16) as f32) * size_factor.clamp(0.3, 3.0))
+        .round()
+        .clamp(48.0, 2400.0) as u32
+}
+
+struct LoadedRenderSource {
+    source: RenderSource,
+    initial_size: (u32, u32),
+    unscaled_base_width: u32,
+    hit_mask: AlphaHitMask,
+    alpha_stats: AlphaStats,
+}
+
 fn load_static_source(
     config: &PetWindowConfig,
     fallback_reason: Option<String>,
-) -> Result<(RenderSource, (u32, u32), AlphaHitMask, AlphaStats), WindowError> {
-    let sprite_path = config.sprite_path.clone().ok_or_else(|| {
-        WindowError::Platform("missing sprite path: pass --sprite <path> or --live2d <model3.json>".to_string())
-    })?;
+    initial_size_factor: f32,
+) -> Result<LoadedRenderSource, WindowError> {
+    let (sprite_source, is_embedded) = if let Some(path) = config.sprite_path.clone() {
+        (StaticSpriteSource::Path(path), false)
+    } else if let Some(bytes) = config.sprite_bytes.clone() {
+        (
+            StaticSpriteSource::Embedded {
+                label: "<embedded-default-pet>".to_string(),
+                bytes,
+            },
+            true,
+        )
+    } else {
+        return Err(WindowError::Platform(
+            "missing sprite path: pass --sprite <path> or --live2d <model3.json>".to_string(),
+        ));
+    };
     if let Some(ref reason) = fallback_reason {
         eprintln!(
             "[pet-window] falling back to static sprite '{}' (reason: {reason})",
-            sprite_path.display()
+            sprite_source.display_label()
         );
     }
-    let frame = PremultipliedFrame::load_from_path_with_dims(
-        &sprite_path,
-        config.scale,
-        config.width,
-        config.height,
-    )?;
+
+    let sf = initial_size_factor.clamp(0.3, 3.0);
+    let (frame, unscaled_base_width) = if let Some(explicit_w) = config.width {
+        let base_w = explicit_w.max(16);
+        let scaled_w = scaled_static_width(base_w, sf);
+        let scaled_h = config
+            .height
+            .map(|h| ((h.max(16) as f32) * sf).round().clamp(48.0, 2400.0) as u32);
+        let frame = sprite_source.load_frame(1.0, Some(scaled_w), scaled_h)?;
+        (frame, base_w)
+    } else if is_embedded && config.height.is_none() {
+        let base_w = DEFAULT_EMBEDDED_FALLBACK_WIDTH_PX;
+        let scaled_w = scaled_static_width(base_w, sf);
+        let frame = sprite_source.load_frame(1.0, Some(scaled_w), None)?;
+        (frame, base_w)
+    } else {
+        let scaled_h = config
+            .height
+            .map(|h| ((h.max(16) as f32) * sf).round().clamp(48.0, 2400.0) as u32);
+        let effective_scale = if scaled_h.is_some() {
+            1.0
+        } else {
+            let base_scale = if config.scale.is_finite() && config.scale > 0.0 {
+                config.scale
+            } else {
+                1.0
+            };
+            base_scale * sf
+        };
+        let frame = sprite_source.load_frame(effective_scale, None, scaled_h)?;
+        let base_w = ((frame.width as f32) / sf).round().max(16.0) as u32;
+        (frame, base_w)
+    };
     let size = (frame.width, frame.height);
     let hit_mask = AlphaHitMask::from_rgba(
         &frame.straight_rgba,
@@ -645,16 +821,17 @@ fn load_static_source(
         config.alpha_threshold,
     );
     let alpha_stats = frame.alpha_stats(config.alpha_threshold);
-    Ok((
-        RenderSource::Static {
+    Ok(LoadedRenderSource {
+        source: RenderSource::Static {
             frame,
-            sprite_path,
+            sprite_source,
             fallback_reason,
         },
-        size,
+        initial_size: size,
+        unscaled_base_width,
         hit_mask,
         alpha_stats,
-    ))
+    })
 }
 
 #[cfg(feature = "live2d")]
@@ -690,7 +867,8 @@ struct PetWindowApp {
     proxy: winit::event_loop::EventLoopProxy<PetUserEvent>,
     config: PetWindowConfig,
     source: RenderSource,
-    base_window_size: (u32, u32),
+    /// Immutable `size_factor == 1.0` logical base width so repeated resizes never accumulate drift.
+    unscaled_base_width: u32,
     window_size: (u32, u32),
     size_factor: f32,
     live2d_scale: f32,
@@ -820,24 +998,18 @@ impl PetWindowApp {
     ) -> Result<String, String> {
         if let Some(sf) = size_factor.filter(|v| v.is_finite()) {
             let clamped = sf.clamp(0.3, 3.0);
-            let old_sf = self.size_factor.max(0.1);
             self.size_factor = clamped;
             #[allow(irrefutable_let_patterns)]
             if let RenderSource::Static {
                 ref mut frame,
-                ref sprite_path,
+                ref sprite_source,
                 ..
             } = self.source
             {
-                let base_w = ((self.base_window_size.0 as f32) / old_sf).max(16.0);
-                let new_w = (base_w * clamped).round().clamp(48.0, 2400.0) as u32;
-                let new_frame = PremultipliedFrame::load_from_path_with_dims(
-                    sprite_path,
-                    1.0,
-                    Some(new_w),
-                    None,
-                )
-                .map_err(|e| e.to_string())?;
+                let new_w = scaled_static_width(self.unscaled_base_width, clamped);
+                let new_frame = sprite_source
+                    .load_frame(1.0, Some(new_w), None)
+                    .map_err(|e| e.to_string())?;
                 let old_w = self.window_size.0 as i32;
                 let old_h = self.window_size.1 as i32;
                 let nw = new_frame.width;
@@ -847,7 +1019,6 @@ impl PetWindowApp {
                 let new_y = self.window_origin.y + (old_h - nh as i32);
                 self.window_origin = ScreenPoint { x: new_x, y: new_y };
                 self.window_size = (nw, nh);
-                self.base_window_size = (nw, nh);
                 let new_mask = AlphaHitMask::from_rgba(
                     &new_frame.straight_rgba,
                     nw,
@@ -999,11 +1170,15 @@ impl PetWindowApp {
         };
 
         let endpoint = server.endpoint().to_string();
-        match Command::new(&panel_bin)
-            .arg("--ipc-endpoint")
-            .arg(&endpoint)
-            .spawn()
+        let mut cmd = Command::new(&panel_bin);
+        cmd.arg("--ipc-endpoint").arg(&endpoint);
+        #[cfg(target_os = "windows")]
         {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+        match cmd.spawn() {
             Ok(child) => {
                 eprintln!(
                     "[pet-window] spawned panel pid={} bin={} endpoint={}",
@@ -1507,7 +1682,7 @@ impl PetWindowApp {
 
         let (render_mode, sprite_path_str, fallback_reason, live2d_report) = match &self.source {
             RenderSource::Static {
-                sprite_path,
+                sprite_source,
                 fallback_reason,
                 ..
             } => (
@@ -1516,7 +1691,7 @@ impl PetWindowApp {
                 } else {
                     "sprite".to_string()
                 },
-                sprite_path.display().to_string(),
+                sprite_source.display_label(),
                 fallback_reason.clone(),
                 None,
             ),

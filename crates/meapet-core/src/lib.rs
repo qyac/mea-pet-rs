@@ -25,7 +25,8 @@ use meapet_agent::{
 };
 use meapet_audio::{probe_audio_output, AudioPlayer, EchoGate};
 use meapet_config::{
-    builtin_provider_presets, generate_hex_id, ConfigV2, ACQUISITION_CHANNELS, PAID_CHANNEL_NOTICE,
+    builtin_provider_presets, generate_hex_id, is_env_placeholder, ConfigV2, ACQUISITION_CHANNELS,
+    PAID_CHANNEL_NOTICE,
 };
 use meapet_conversation::{
     build_output_protocol_prompt, GenerationGuard, MeaPetOutputStreamParser, PresentationAction,
@@ -330,6 +331,16 @@ impl AppRuntime {
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
+    }
+
+    pub fn set_renderer_name(&self, renderer: impl Into<String>) {
+        let name = renderer.into();
+        if !name.trim().is_empty() {
+            self.capabilities
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .renderer = name;
+        }
     }
 
     pub fn companion_state_snapshot(&self) -> CompanionState {
@@ -799,35 +810,51 @@ impl AppRuntime {
 
         // Start Companion MCP ONLY when enabled AND not using Agent Link (`docs/backend-and-control.md` §3.4)
         if cfg.agent_control.enabled && !is_agent_link {
-            if cfg.agent_control.resolved_auth_token().is_empty() {
-                // Auto-generate >= 32 char high-entropy token and persist back to config
+            let raw_token = cfg.agent_control.auth_token.trim();
+            if raw_token.is_empty() {
+                // Auto-generate >= 32 char OS CSPRNG token and persist back to config ONLY when raw field is empty
                 let generated = generate_hex_id(24); // 48 hex chars
                 cfg.agent_control.auth_token = generated;
                 *self.config.write().unwrap_or_else(|e| e.into_inner()) = cfg.clone();
                 if let Some(ref p) = self.config_path {
                     let _ = cfg.save(p);
                 }
+            } else if is_env_placeholder(raw_token)
+                && cfg.agent_control.resolved_auth_token().is_empty()
+            {
+                // Fail-closed: NEVER overwrite a configured $ENV_VAR placeholder on disk when unset!
+                *self
+                    .mcp_last_error
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = Some(format!(
+                    "Companion MCP auth_token 引用的环境变量 '{raw_token}' 未设置，已拒绝启动（未覆盖磁盘配置）。"
+                ));
             }
-            let mcp_cfg = McpServerConfig {
-                listen_host: cfg.agent_control.listen_host.clone(),
-                port: cfg.agent_control.port,
-                allowed_agent_ip: cfg.agent_control.allowed_agent_ip.clone(),
-                auth_token: cfg.agent_control.resolved_auth_token(),
-                allow_insecure_http: cfg.agent_control.allow_insecure_http,
-                cert_file: cfg.agent_control.cert_file.clone(),
-                key_file: cfg.agent_control.key_file.clone(),
-                ca_file: cfg.agent_control.ca_file.clone(),
-                ..McpServerConfig::default()
-            };
-            match CompanionMcpServer::start(mcp_cfg, Arc::clone(&self.registry)).await {
-                Ok(server) => {
-                    *self.mcp_server.lock().unwrap_or_else(|e| e.into_inner()) = Some(server);
-                }
-                Err(reason) => {
-                    *self
-                        .mcp_last_error
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner()) = Some(reason);
+
+            if !is_env_placeholder(cfg.agent_control.auth_token.trim())
+                || !cfg.agent_control.resolved_auth_token().is_empty()
+            {
+                let mcp_cfg = McpServerConfig {
+                    listen_host: cfg.agent_control.listen_host.clone(),
+                    port: cfg.agent_control.port,
+                    allowed_agent_ip: cfg.agent_control.allowed_agent_ip.clone(),
+                    auth_token: cfg.agent_control.resolved_auth_token(),
+                    allow_insecure_http: cfg.agent_control.allow_insecure_http,
+                    cert_file: cfg.agent_control.cert_file.clone(),
+                    key_file: cfg.agent_control.key_file.clone(),
+                    ca_file: cfg.agent_control.ca_file.clone(),
+                    ..McpServerConfig::default()
+                };
+                match CompanionMcpServer::start(mcp_cfg, Arc::clone(&self.registry)).await {
+                    Ok(server) => {
+                        *self.mcp_server.lock().unwrap_or_else(|e| e.into_inner()) = Some(server);
+                    }
+                    Err(reason) => {
+                        *self
+                            .mcp_last_error
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner()) = Some(reason);
+                    }
                 }
             }
         }
@@ -3066,48 +3093,10 @@ impl AppRuntime {
             PanelCommand::SaveConfig { config_json } => {
                 match serde_json::from_str::<ConfigV2>(&config_json) {
                     Ok(mut incoming) => {
-                        // If a secret field came back masked as "***", preserve the existing value!
+                        // Restore every redacted ("***") secret field—including Memory v2 keys—
+                        // using ConfigV2's single-source-of-truth restoration helper.
                         let existing = self.config_snapshot();
-                        if incoming.llm.direct.api_key == "***" {
-                            incoming.llm.direct.api_key = existing.llm.direct.api_key;
-                        }
-                        if incoming.llm.agent.auth_token == "***" {
-                            incoming.llm.agent.auth_token = existing.llm.agent.auth_token;
-                        }
-                        if incoming.agent_control.auth_token == "***" {
-                            incoming.agent_control.auth_token = existing.agent_control.auth_token;
-                        }
-                        if incoming.tts.api_key == "***" {
-                            incoming.tts.api_key = existing.tts.api_key;
-                        }
-                        if incoming.vision.api_key == "***" {
-                            incoming.vision.api_key = existing.vision.api_key;
-                        }
-                        if incoming.onebot.forward_ws.access_token == "***" {
-                            incoming.onebot.forward_ws.access_token =
-                                existing.onebot.forward_ws.access_token;
-                        }
-                        if incoming.onebot.reverse_ws.access_token == "***" {
-                            incoming.onebot.reverse_ws.access_token =
-                                existing.onebot.reverse_ws.access_token;
-                        }
-                        if incoming.onebot.http_api.access_token == "***" {
-                            incoming.onebot.http_api.access_token =
-                                existing.onebot.http_api.access_token;
-                        }
-                        if incoming.onebot.http_post.access_token == "***" {
-                            incoming.onebot.http_post.access_token =
-                                existing.onebot.http_post.access_token;
-                        }
-                        if incoming.onebot.hub.access_token == "***" {
-                            incoming.onebot.hub.access_token = existing.onebot.hub.access_token;
-                        }
-                        if incoming.onebot.hub.push_token == "***" {
-                            incoming.onebot.hub.push_token = existing.onebot.hub.push_token;
-                        }
-                        if incoming.voice_input.asr.api_key == "***" {
-                            incoming.voice_input.asr.api_key = existing.voice_input.asr.api_key;
-                        }
+                        incoming.restore_redacted_secrets(&existing);
                         let rt = Arc::clone(self);
                         match rt_handle.block_on(async move { rt.reload_config(incoming).await }) {
                             Ok(()) => PetToPanel::JsonResponse {
@@ -4536,7 +4525,10 @@ mod tests {
         let api_call: Value = serde_json::from_str(&reply_raw).unwrap();
         assert_eq!(api_call["action"], "send_private_msg");
         assert_eq!(api_call["params"]["user_id"], 777);
-        assert_eq!(api_call["params"]["message"], "QQ 收到啦，主人！");
+        assert_eq!(
+            api_call["params"]["message"],
+            json!([{ "type": "text", "data": { "text": "QQ 收到啦，主人！" } }])
+        );
 
         // 4. Local user preemption of an active OneBot turn must release OneBot's serial slot
         ws_tx
@@ -5162,5 +5154,80 @@ mod tests {
         }
 
         rt.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn save_config_preserves_memory_v2_secrets_and_mcp_never_overwrites_unset_env_placeholder()
+    {
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("meapet_core_sec_{ts}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.json");
+
+        let mut cfg = ConfigV2::default();
+        cfg.agent_control.enabled = true;
+        cfg.agent_control.auth_token = "$MEAPET_UNSET_TEST_MCP_TOKEN_9999".to_string();
+        cfg.memory.sleep_consolidation.model_override.api_key = "sk-sleep-secret".to_string();
+        cfg.memory.embedding.api_key = "sk-embed-secret".to_string();
+        cfg.save(&cfg_path).unwrap();
+
+        let opts = RuntimeOptions {
+            config_path: Some(cfg_path.clone()),
+            memory_db_path: None,
+            enable_audio_output: false,
+            ..RuntimeOptions::headless_in_memory()
+        };
+        let rt = AppRuntime::start(opts).await.expect("start runtime");
+
+        // CORE-02: unset $ENV_VAR placeholder must NOT be overwritten on disk or in memory, and MCP must fail-closed
+        assert_eq!(
+            rt.config_snapshot().agent_control.auth_token,
+            "$MEAPET_UNSET_TEST_MCP_TOKEN_9999"
+        );
+        let disk_raw = std::fs::read_to_string(&cfg_path).unwrap();
+        assert!(disk_raw.contains("$MEAPET_UNSET_TEST_MCP_TOKEN_9999"));
+        assert!(rt.mcp_server.lock().unwrap().is_none());
+        assert!(rt
+            .mcp_last_error
+            .lock()
+            .unwrap()
+            .as_deref()
+            .unwrap_or("")
+            .contains("未设置"));
+
+        // CORE-05: panel round-trip of redacted config must preserve Memory v2 plaintext keys
+        let redacted_json = serde_json::to_string(&rt.config_snapshot().redacted()).unwrap();
+        assert!(!redacted_json.contains("sk-sleep-secret"));
+        assert!(!redacted_json.contains("sk-embed-secret"));
+        let handle = tokio::runtime::Handle::current();
+        let rt_clone = Arc::clone(&rt);
+        let resp = tokio::task::spawn_blocking(move || {
+            rt_clone.handle_ipc_request(
+                meapet_protocol::PanelToPet {
+                    id: 1,
+                    sent_unix_nanos: 0,
+                    command: PanelCommand::SaveConfig {
+                        config_json: redacted_json,
+                    },
+                },
+                &handle,
+                PetSnapshot::default,
+            )
+        })
+        .await
+        .unwrap();
+        assert!(matches!(resp, PetToPanel::JsonResponse { ok: true, .. }));
+        let after = rt.config_snapshot();
+        assert_eq!(
+            after.memory.sleep_consolidation.model_override.api_key,
+            "sk-sleep-secret"
+        );
+        assert_eq!(after.memory.embedding.api_key, "sk-embed-secret");
+
+        rt.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -339,6 +339,124 @@ pub fn state_path_for_config(config_path: Option<&Path>, filename: &str) -> Path
     }
 }
 
+/// Checks whether `dir` exists (or can be created) and allows creating files.
+fn is_dir_writable(dir: &Path) -> bool {
+    if !dir.exists() && fs::create_dir_all(dir).is_err() {
+        return false;
+    }
+    let probe = dir.join(format!(
+        ".meapet_write_probe_{}_{}",
+        std::process::id(),
+        crate::generate_hex_id(4)
+    ));
+    match fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&probe)
+    {
+        Ok(_) => {
+            let _ = fs::remove_file(&probe);
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+/// Returns `true` when `dir` looks like a Cargo build output directory
+/// (`.../target/debug`, `.../target/release`, `.../target/<triple>/release`, `.../target/debug/deps`, etc.)
+/// so dev/test binaries never write persistent user config/DB into `target/`.
+pub fn is_cargo_target_output_dir(dir: &Path) -> bool {
+    let dir_name_is_profile = dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(|n| {
+            n.eq_ignore_ascii_case("debug")
+                || n.eq_ignore_ascii_case("release")
+                || n.eq_ignore_ascii_case("deps")
+                || n.eq_ignore_ascii_case("examples")
+        })
+        .unwrap_or(false);
+
+    let mut cur = Some(dir);
+    for depth in 0..=4 {
+        let Some(anc) = cur else {
+            break;
+        };
+        if depth > 0
+            && anc
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(|n| n.eq_ignore_ascii_case("target"))
+                .unwrap_or(false)
+        {
+            let has_cargo_toml = anc
+                .parent()
+                .map(|p| p.join("Cargo.toml").is_file())
+                .unwrap_or(false);
+            if has_cargo_toml || dir_name_is_profile {
+                return true;
+            }
+        }
+        cur = anc.parent();
+    }
+    false
+}
+
+/// Returns the platform-standard per-user persistent data directory for MeaPet.
+pub fn platform_user_data_dir() -> PathBuf {
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(appdata) = std::env::var_os("APPDATA") {
+            let p = PathBuf::from(appdata);
+            if !p.as_os_str().is_empty() {
+                return p.join("MeaPet");
+            }
+        }
+        if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+            let p = PathBuf::from(local);
+            if !p.as_os_str().is_empty() {
+                return p.join("MeaPet");
+            }
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        if let Some(xdg) = std::env::var_os("XDG_DATA_HOME") {
+            let p = PathBuf::from(xdg);
+            if !p.as_os_str().is_empty() {
+                return p.join("meapet");
+            }
+        }
+        if let Some(home) = std::env::var_os("HOME") {
+            let p = PathBuf::from(home);
+            if !p.as_os_str().is_empty() {
+                return p.join(".local").join("share").join("meapet");
+            }
+        }
+    }
+    std::env::temp_dir().join("meapet")
+}
+
+/// Resolves the default persistent data directory:
+/// - Prefers the executable's directory for portable installs when writable AND NOT inside Cargo `target/`;
+/// - Otherwise falls back to `fallback_dir` (`platform_user_data_dir()`).
+pub fn resolve_portable_data_dir_with(exe_dir: Option<&Path>, fallback_dir: PathBuf) -> PathBuf {
+    if let Some(dir) = exe_dir {
+        if !is_cargo_target_output_dir(dir) && is_dir_writable(dir) {
+            return dir.to_path_buf();
+        }
+    }
+    let _ = fs::create_dir_all(&fallback_dir);
+    fallback_dir
+}
+
+/// Resolves the shared default persistent data directory for `meapet-desktop` and `meapet-panel`.
+pub fn resolve_default_data_dir() -> PathBuf {
+    let exe_path = std::env::current_exe().ok();
+    let exe_dir = exe_path.as_deref().and_then(Path::parent);
+    resolve_portable_data_dir_with(exe_dir, platform_user_data_dir())
+}
+
 pub fn load_pet_window_state(path: &Path) -> Option<PetWindowState> {
     let text = fs::read_to_string(path).ok()?;
     let raw: PetWindowState = serde_json::from_str(&text).ok()?;

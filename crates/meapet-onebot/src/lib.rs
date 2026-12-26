@@ -38,10 +38,13 @@ pub use protocol::{
     parse_cq_string, parse_incoming_message, segments_to_plain_text_and_mentions, summarize_event,
     ApiRequest, ApiResponse, ConversationTarget, IncomingMessage, MessageSegment,
 };
-pub use transport::{verify_onebot_auth, HttpApiSender, SenderRegistry, UpstreamSender, MAX_BODY_BYTES};
+pub use transport::{
+    verify_json_content_type, verify_onebot_auth, verify_onebot_host_header,
+    verify_onebot_origin_header, HttpApiSender, SenderRegistry, UpstreamSender, MAX_BODY_BYTES,
+};
 pub use validation::{
-    is_hub_action_allowed, is_loopback_bind, normalize_http_path, validate_onebot_config,
-    HUB_ALLOWED_ACTIONS, HUB_SEND_ACTIONS,
+    is_hub_action_allowed, is_loopback_bind, normalize_http_path, resolve_onebot_token,
+    validate_onebot_config, HUB_ALLOWED_ACTIONS, HUB_SEND_ACTIONS,
 };
 
 /// A queued inbound QQ message waiting for MeaPet's serial conversation loop.
@@ -108,11 +111,43 @@ pub struct OneBotService {
 
 impl OneBotService {
     /// Validates config and starts all enabled OneBot transports & Hub listeners.
-    pub async fn start(config: OneBotConfig) -> Result<Arc<Self>, String> {
+    pub async fn start(mut config: OneBotConfig) -> Result<Arc<Self>, String> {
         let issues = validate_onebot_config(&config);
         if !issues.is_empty() {
             return Err(issues.join("; "));
         }
+        // Resolve all 6 OneBot token fields via $ENV_VAR once at startup (fail-closed)
+        if config.forward_ws.enabled {
+            config.forward_ws.access_token = resolve_onebot_token(
+                "onebot.forward_ws.access_token",
+                &config.forward_ws.access_token,
+            )?;
+        }
+        if config.reverse_ws.enabled {
+            config.reverse_ws.access_token = resolve_onebot_token(
+                "onebot.reverse_ws.access_token",
+                &config.reverse_ws.access_token,
+            )?;
+        }
+        if config.http_api.enabled {
+            config.http_api.access_token = resolve_onebot_token(
+                "onebot.http_api.access_token",
+                &config.http_api.access_token,
+            )?;
+        }
+        if config.http_post.enabled {
+            config.http_post.access_token = resolve_onebot_token(
+                "onebot.http_post.access_token",
+                &config.http_post.access_token,
+            )?;
+        }
+        if config.hub.enabled {
+            config.hub.access_token =
+                resolve_onebot_token("onebot.hub.access_token", &config.hub.access_token)?;
+            config.hub.push_token =
+                resolve_onebot_token("onebot.hub.push_token", &config.hub.push_token)?;
+        }
+
         let push_client = reqwest::Client::builder()
             .timeout(Duration::from_secs_f64(
                 config.hub.push_timeout_s.clamp(1.0, 60.0),
@@ -208,6 +243,7 @@ impl OneBotService {
             let actual: SocketAddr = listener
                 .local_addr()
                 .map_err(|e| format!("OneBot 读取监听地址失败: {e}"))?;
+            let loopback_bind = is_loopback_bind(&host) || actual.ip().is_loopback();
             listening_addrs.push(actual.to_string());
 
             let mut router = Router::new();
@@ -217,6 +253,8 @@ impl OneBotService {
                         let st = EndpointState {
                             inner: Arc::clone(&inner),
                             token,
+                            listen_addr: actual,
+                            is_loopback: loopback_bind,
                         };
                         router = router.route(&path, get(handle_reverse_ws).with_state(st));
                     }
@@ -224,6 +262,8 @@ impl OneBotService {
                         let st = EndpointState {
                             inner: Arc::clone(&inner),
                             token,
+                            listen_addr: actual,
+                            is_loopback: loopback_bind,
                         };
                         router = router.route(&path, post(handle_http_post).with_state(st));
                     }
@@ -231,6 +271,8 @@ impl OneBotService {
                         let st = EndpointState {
                             inner: Arc::clone(&inner),
                             token,
+                            listen_addr: actual,
+                            is_loopback: loopback_bind,
                         };
                         router = router.route(&path, get(handle_hub_ws).with_state(st));
                     }
@@ -238,6 +280,8 @@ impl OneBotService {
                         let st = EndpointState {
                             inner: Arc::clone(&inner),
                             token,
+                            listen_addr: actual,
+                            is_loopback: loopback_bind,
                         };
                         router = router.route(&path, post(handle_hub_http).with_state(st));
                     }
@@ -372,6 +416,8 @@ enum InboundEndpoint {
 struct EndpointState {
     inner: Arc<ServiceInner>,
     token: String,
+    listen_addr: SocketAddr,
+    is_loopback: bool,
 }
 
 impl ServiceInner {
@@ -552,7 +598,12 @@ impl ServiceInner {
                 ("send_group_msg", m)
             }
         };
-        params.insert("message".to_string(), json!(text));
+        // Send as OneBot v11 structured text segment array so `[CQ:...]` tags in LLM/user text
+        // are NEVER interpreted by the OneBot backend (prevents SSRF / file read / `@all` injection).
+        params.insert(
+            "message".to_string(),
+            json!([{ "type": "text", "data": { "text": text } }]),
+        );
         let resp = self.senders.send(action, params, preferred_source).await;
         if resp.retcode == 0 {
             self.replies_sent.fetch_add(1, Ordering::Relaxed);
@@ -626,6 +677,26 @@ async fn handle_http_post(
     headers: HeaderMap,
     body: Body,
 ) -> Response {
+    if !verify_onebot_host_header(&headers, st.listen_addr, st.is_loopback)
+        || !verify_onebot_origin_header(&headers, st.listen_addr, st.is_loopback)
+    {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(ApiResponse::failed(104, "forbidden host or origin", None)),
+        )
+            .into_response();
+    }
+    if !verify_json_content_type(&headers) {
+        return (
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            Json(ApiResponse::failed(
+                100,
+                "Content-Type must be application/json",
+                None,
+            )),
+        )
+            .into_response();
+    }
     if !verify_onebot_auth(&st.token, &headers, uri.query()) {
         return (
             StatusCode::UNAUTHORIZED,
@@ -647,6 +718,26 @@ async fn handle_hub_http(
     headers: HeaderMap,
     body: Body,
 ) -> Response {
+    if !verify_onebot_host_header(&headers, st.listen_addr, st.is_loopback)
+        || !verify_onebot_origin_header(&headers, st.listen_addr, st.is_loopback)
+    {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(ApiResponse::failed(104, "forbidden host or origin", None)),
+        )
+            .into_response();
+    }
+    if !verify_json_content_type(&headers) {
+        return (
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            Json(ApiResponse::failed(
+                100,
+                "Content-Type must be application/json",
+                None,
+            )),
+        )
+            .into_response();
+    }
     if !verify_onebot_auth(&st.token, &headers, uri.query()) {
         return (
             StatusCode::UNAUTHORIZED,
@@ -686,6 +777,16 @@ async fn handle_reverse_ws(
     headers: HeaderMap,
     ws: WebSocketUpgrade,
 ) -> Response {
+    // Reject cross-origin CSWSH & DNS rebinding BEFORE authentication or WebSocket upgrade!
+    if !verify_onebot_host_header(&headers, st.listen_addr, st.is_loopback)
+        || !verify_onebot_origin_header(&headers, st.listen_addr, st.is_loopback)
+    {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(ApiResponse::failed(104, "forbidden host or origin", None)),
+        )
+            .into_response();
+    }
     // Authenticate BEFORE WebSocket upgrade!
     if !verify_onebot_auth(&st.token, &headers, uri.query()) {
         return (
@@ -750,6 +851,15 @@ async fn handle_hub_ws(
     headers: HeaderMap,
     ws: WebSocketUpgrade,
 ) -> Response {
+    if !verify_onebot_host_header(&headers, st.listen_addr, st.is_loopback)
+        || !verify_onebot_origin_header(&headers, st.listen_addr, st.is_loopback)
+    {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(ApiResponse::failed(104, "forbidden host or origin", None)),
+        )
+            .into_response();
+    }
     if !verify_onebot_auth(&st.token, &headers, uri.query()) {
         return (
             StatusCode::UNAUTHORIZED,
@@ -1065,11 +1175,12 @@ mod tests {
         let turn = service.take_ready_turn().expect("pet turn queued");
         assert!(turn.prompt.contains("梅尔你好"));
 
-        // 5. Pet completes turn -> sends send_group_msg back over reverse WS!
+        // 5. Pet completes turn -> sends send_group_msg back over reverse WS as structured text segment (NET-01)
         let srv_for_reply = Arc::clone(&service);
         let tid = turn.turn_id.clone();
+        let reply_payload = "你好呀，主人！[CQ:image,file=file:///etc/passwd][CQ:at,qq=all]";
         let reply_task = tokio::spawn(async move {
-            srv_for_reply.complete_turn(&tid, "你好呀，主人！").await
+            srv_for_reply.complete_turn(&tid, reply_payload).await
         });
 
         let api_call_raw = tokio::time::timeout(Duration::from_secs(2), rev_rx.next())
@@ -1082,7 +1193,10 @@ mod tests {
         let api_call: Value = serde_json::from_str(&api_call_raw).unwrap();
         assert_eq!(api_call["action"], "send_group_msg");
         assert_eq!(api_call["params"]["group_id"], 555);
-        assert_eq!(api_call["params"]["message"], "你好呀，主人！");
+        assert_eq!(
+            api_call["params"]["message"],
+            json!([{ "type": "text", "data": { "text": reply_payload } }])
+        );
         let echo = api_call["echo"].as_str().unwrap().to_string();
         rev_tx
             .send(TungMsg::Text(
@@ -1115,6 +1229,105 @@ mod tests {
         let ban_resp: Value = serde_json::from_str(&ban_resp_raw).unwrap();
         assert_eq!(ban_resp["retcode"], 103);
         assert_eq!(ban_resp["echo"], "ban-1");
+
+        service.shutdown();
+    }
+
+    #[tokio::test]
+    async fn onebot_blocks_cswsh_csrf_empty_remote_token_and_unresolved_env_placeholder() {
+        // 1. allow_insecure_remote = true with empty token MUST fail validation (NET-02)
+        let mut remote_cfg = OneBotConfig {
+            enabled: true,
+            ..OneBotConfig::default()
+        };
+        remote_cfg.hub.enabled = true;
+        remote_cfg.hub.host = "0.0.0.0".to_string();
+        remote_cfg.hub.allow_insecure_remote = true;
+        remote_cfg.hub.access_token = String::new();
+        assert!(validate_onebot_config(&remote_cfg)
+            .iter()
+            .any(|m| m.contains("非空 access_token")));
+
+        // 2. Unresolved $ENV_VAR placeholder MUST fail-closed (NET-03)
+        let mut env_cfg = OneBotConfig {
+            enabled: true,
+            ..OneBotConfig::default()
+        };
+        env_cfg.http_post.enabled = true;
+        env_cfg.http_api.enabled = true;
+        env_cfg.http_api.api_base = "http://127.0.0.1:5700".to_string();
+        env_cfg.http_post.access_token = "$MEAPET_UNSET_ONEBOT_TOKEN_9999".to_string();
+        assert!(validate_onebot_config(&env_cfg)
+            .iter()
+            .any(|m| m.contains("未设置")));
+        assert!(OneBotService::start(env_cfg).await.is_err());
+
+        // 3. Resolved $ENV_VAR works; cross-origin WS (CSWSH) and text/plain POST (CSRF) are blocked
+        std::env::set_var("MEAPET_TEST_ONEBOT_TOK", "resolved-secret-42");
+        let mut cfg = OneBotConfig {
+            enabled: true,
+            ..OneBotConfig::default()
+        };
+        cfg.hub.enabled = true;
+        cfg.hub.port = 0;
+        cfg.hub.access_token = "$MEAPET_TEST_ONEBOT_TOK".to_string();
+        let service = OneBotService::start(cfg).await.expect("start with env token");
+        let addr = service.listening_addrs()[0].clone();
+        let http = reqwest::Client::new();
+
+        // Literal placeholder "$MEAPET_TEST_ONEBOT_TOK" must be rejected with 401
+        let lit_resp = http
+            .post(format!("http://{addr}/onebot/v11/hub/http"))
+            .header("Authorization", "Bearer $MEAPET_TEST_ONEBOT_TOK")
+            .json(&json!({"action": "get_status"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(lit_resp.status(), StatusCode::UNAUTHORIZED);
+
+        // text/plain CSRF POST must be rejected with 415
+        let csrf_resp = http
+            .post(format!("http://{addr}/onebot/v11/hub/http"))
+            .header("Authorization", "Bearer resolved-secret-42")
+            .header("Content-Type", "text/plain")
+            .body(r#"{"action":"get_status"}"#)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(csrf_resp.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
+
+        // Cross-origin POST must be rejected with 403
+        let bad_origin_http = http
+            .post(format!("http://{addr}/onebot/v11/hub/http"))
+            .header("Origin", "https://evil.example")
+            .header("Authorization", "Bearer resolved-secret-42")
+            .json(&json!({"action": "get_status"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_origin_http.status(), StatusCode::FORBIDDEN);
+
+        // Cross-origin WS (CSWSH) must be rejected before upgrade
+        let mut cswsh_req = format!("ws://{addr}/onebot/v11/hub")
+            .into_client_request()
+            .unwrap();
+        cswsh_req
+            .headers_mut()
+            .insert("Origin", "https://evil.example".parse().unwrap());
+        cswsh_req
+            .headers_mut()
+            .insert("Authorization", "Bearer resolved-secret-42".parse().unwrap());
+        assert!(tokio_tungstenite::connect_async(cswsh_req).await.is_err());
+
+        // Legitimate JSON request with resolved env token succeeds
+        let ok_resp = http
+            .post(format!("http://{addr}/onebot/v11/hub/http"))
+            .header("Authorization", "Bearer resolved-secret-42")
+            .json(&json!({"action": "get_status"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ok_resp.status(), StatusCode::OK);
 
         service.shutdown();
     }

@@ -601,10 +601,11 @@ mod dynlib {
     impl NativeLibrary {
         pub fn open(path: &Path) -> Result<Self, String> {
             let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+            // Never pass flags = 0 (which searches CWD and enables CWE-427 DLL hijacking).
             let flags = if path.is_absolute() {
                 LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS
             } else {
-                0
+                LOAD_LIBRARY_SEARCH_DEFAULT_DIRS
             };
             let module = unsafe { LoadLibraryExW(wide.as_ptr(), ptr::null_mut(), flags) };
             if module.is_null() {
@@ -701,6 +702,21 @@ struct SherpaApi {
     get_version_str: Option<GetVersionStrFn>,
 }
 
+fn resolve_candidate_open_path(candidate: &Path) -> Option<(PathBuf, bool)> {
+    let has_dir = candidate.components().count() > 1;
+    if has_dir {
+        if !candidate.is_file() {
+            return None;
+        }
+        // LoadLibraryExW needs a fully qualified native path when resolving sibling DLLs.
+        let canonical = candidate.canonicalize().unwrap_or_else(|_| candidate.to_path_buf());
+        Some((canonical, true))
+    } else {
+        // NEVER canonicalize a bare filename against CWD (prevents Windows CWE-427 DLL hijacking).
+        Some((candidate.to_path_buf(), false))
+    }
+}
+
 impl SherpaApi {
     fn load_from_candidates(candidates: &[PathBuf]) -> Result<Self, SherpaError> {
         let mut searched = Vec::new();
@@ -708,17 +724,14 @@ impl SherpaApi {
         for candidate in candidates {
             let display = candidate.display().to_string();
             searched.push(display.clone());
-            // For explicit paths (with directory separators), skip nonexistent files quickly.
-            if candidate.components().count() > 1 && !candidate.is_file() {
+            let Some((path, explicit_file_exists)) = resolve_candidate_open_path(candidate) else {
                 continue;
-            }
-            // LoadLibraryExW needs a fully qualified native path when resolving sibling DLLs.
-            let path = candidate.canonicalize().unwrap_or_else(|_|candidate.clone());
+            };
             match dynlib::NativeLibrary::open(&path) {
                 Ok(lib) => {
                     return Self::bind_symbols(lib, candidate.clone());
                 }
-                Err(reason) if candidate.is_file() => {
+                Err(reason) if explicit_file_exists => {
                     return Err(SherpaError::LoadFailed {library_path: display, reason});
                 }
                 Err(_) => continue,
@@ -774,7 +787,7 @@ impl SherpaApi {
     }
 }
 
-/// Returns default dynamic library search candidates (`SHERPA_ONNX_LIB` env var + standard library name).
+/// Returns default dynamic library search candidates (`SHERPA_ONNX_LIB` env var + exe dir + standard library name).
 pub fn default_library_candidates(explicit: Option<&Path>) -> Vec<PathBuf> {
     let mut out = Vec::new();
     if let Some(p) = explicit {
@@ -784,7 +797,15 @@ pub fn default_library_candidates(explicit: Option<&Path>) -> Vec<PathBuf> {
         out.push(PathBuf::from(env_path));
     }
     #[cfg(target_os = "windows")]
-    out.push(PathBuf::from("sherpa-onnx-c-api.dll"));
+    {
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(exe_dir) = exe.parent() {
+                out.push(exe_dir.join("sherpa-onnx-c-api.dll"));
+                out.push(exe_dir.join("sherpa-onnx").join("sherpa-onnx-c-api.dll"));
+            }
+        }
+        out.push(PathBuf::from("sherpa-onnx-c-api.dll"));
+    }
     #[cfg(target_os = "linux")]
     out.push(PathBuf::from("libsherpa-onnx-c-api.so"));
     #[cfg(target_os = "macos")]
@@ -1117,5 +1138,17 @@ mod tests {
         let not_a_lib = [PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml")];
         let status = probe_sherpa(&not_a_lib, None);
         assert!(matches!(status, SherpaStatus::LoadFailed { .. }));
+    }
+
+    #[test]
+    fn bare_library_name_is_never_canonicalized_against_cwd() {
+        // Cargo.toml exists in the crate CWD during `cargo test`, yet as a bare filename it must
+        // NEVER be canonicalized into a CWD absolute path (prevents Windows CWE-427 DLL hijacking).
+        let bare = Path::new("Cargo.toml");
+        let (resolved, explicit_file_exists) =
+            resolve_candidate_open_path(bare).expect("bare name stays bare");
+        assert_eq!(resolved, PathBuf::from("Cargo.toml"));
+        assert!(!resolved.is_absolute());
+        assert!(!explicit_file_exists);
     }
 }

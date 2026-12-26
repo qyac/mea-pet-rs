@@ -1195,10 +1195,7 @@ struct WizardBoundsState {
 }
 
 fn wizard_state_path() -> std::path::PathBuf {
-    std::env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(|d| d.join("wizard_window_state.json")))
-        .unwrap_or_else(|| std::path::PathBuf::from("wizard_window_state.json"))
+    meapet_config::resolve_default_data_dir().join(meapet_config::WIZARD_WINDOW_STATE_FILENAME)
 }
 
 fn load_wizard_bounds(path: &std::path::Path) -> Option<WizardBoundsState> {

@@ -29,12 +29,13 @@ pub use phase2::{
 };
 pub use phase3::{
     assert_update_safe, builtin_provider_presets, clamp_position_to_work_areas,
-    detect_preset_by_url, is_protected_relpath, load_pet_window_state, load_wizard_window_state,
-    preset_by_id, save_pet_window_state, save_wizard_window_state, state_path_for_config,
-    ClickFeedbackConfig, PetWindowState, ProviderPreset, ScreenRect, TtsTranslationConfig,
-    UpdateConfig, UpdateProtectedError, VoiceAsrConfig, WatcherConfig, WizardWindowState,
-    ACQUISITION_CHANNELS, PAID_CHANNEL_NOTICE, PET_WINDOW_STATE_FILENAME, UPDATE_PROTECTED,
-    WIZARD_WINDOW_STATE_FILENAME,
+    detect_preset_by_url, is_cargo_target_output_dir, is_protected_relpath, load_pet_window_state,
+    load_wizard_window_state, platform_user_data_dir, preset_by_id, resolve_default_data_dir,
+    resolve_portable_data_dir_with, save_pet_window_state, save_wizard_window_state,
+    state_path_for_config, ClickFeedbackConfig, PetWindowState, ProviderPreset, ScreenRect,
+    TtsTranslationConfig, UpdateConfig, UpdateProtectedError, VoiceAsrConfig, WatcherConfig,
+    WizardWindowState, ACQUISITION_CHANNELS, PAID_CHANNEL_NOTICE, PET_WINDOW_STATE_FILENAME,
+    UPDATE_PROTECTED, WIZARD_WINDOW_STATE_FILENAME,
 };
 
 /// Current configuration schema version.
@@ -869,6 +870,60 @@ impl ConfigV2 {
         copy
     }
 
+    /// Restores every secret field that arrived masked as `"***"` back to its value in `existing`.
+    /// Must stay 1:1 with [`ConfigV2::redacted`].
+    pub fn restore_redacted_secrets(&mut self, existing: &Self) {
+        fn restore_if_masked(field: &mut String, prev: &str) {
+            if field.trim() == "***" {
+                *field = prev.to_string();
+            }
+        }
+        restore_if_masked(&mut self.llm.direct.api_key, &existing.llm.direct.api_key);
+        restore_if_masked(&mut self.llm.agent.auth_token, &existing.llm.agent.auth_token);
+        restore_if_masked(
+            &mut self.agent_control.auth_token,
+            &existing.agent_control.auth_token,
+        );
+        restore_if_masked(&mut self.tts.api_key, &existing.tts.api_key);
+        restore_if_masked(&mut self.vision.api_key, &existing.vision.api_key);
+        restore_if_masked(
+            &mut self.voice_input.asr.api_key,
+            &existing.voice_input.asr.api_key,
+        );
+        restore_if_masked(
+            &mut self.onebot.forward_ws.access_token,
+            &existing.onebot.forward_ws.access_token,
+        );
+        restore_if_masked(
+            &mut self.onebot.reverse_ws.access_token,
+            &existing.onebot.reverse_ws.access_token,
+        );
+        restore_if_masked(
+            &mut self.onebot.http_api.access_token,
+            &existing.onebot.http_api.access_token,
+        );
+        restore_if_masked(
+            &mut self.onebot.http_post.access_token,
+            &existing.onebot.http_post.access_token,
+        );
+        restore_if_masked(
+            &mut self.onebot.hub.access_token,
+            &existing.onebot.hub.access_token,
+        );
+        restore_if_masked(
+            &mut self.onebot.hub.push_token,
+            &existing.onebot.hub.push_token,
+        );
+        restore_if_masked(
+            &mut self.memory.sleep_consolidation.model_override.api_key,
+            &existing.memory.sleep_consolidation.model_override.api_key,
+        );
+        restore_if_masked(
+            &mut self.memory.embedding.api_key,
+            &existing.memory.embedding.api_key,
+        );
+    }
+
     /// Generates installation-local IDs when `device_id`, `session_id`, or OpenClaw `session_key` is empty.
     pub fn ensure_runtime_ids(&mut self) -> bool {
         let mut changed = false;
@@ -890,27 +945,16 @@ impl ConfigV2 {
     }
 }
 
-/// Generates a high-entropy URL-safe hex token of `bytes * 2` characters (minimum 32 chars for MCP).
+/// Generates a cryptographically strong URL-safe hex token of `num_bytes * 2` characters
+/// using the operating system's CSPRNG (minimum 32 chars for Companion MCP).
 pub fn generate_hex_id(num_bytes: usize) -> String {
+    let mut bytes = vec![0u8; num_bytes];
+    getrandom::getrandom(&mut bytes)
+        .expect("OS CSPRNG (getrandom) unavailable while generating token");
     let mut out = String::with_capacity(num_bytes * 2);
-    let mut seed = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos() as u64)
-        .unwrap_or(0x9e37_79b9_7f4a_7c15)
-        ^ (std::process::id() as u64).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-    // Mix in stack address entropy
-    let stack_addr = (&out as *const String as usize) as u64;
-    seed ^= stack_addr.rotate_left(17);
-
-    for i in 0..num_bytes {
-        // SplitMix64 mixing
-        seed = seed.wrapping_add(0x9e37_79b9_7f4a_7c15 ^ (i as u64));
-        let mut z = seed;
-        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-        z ^= z >> 31;
-        let byte = (z & 0xff) as u8;
-        out.push_str(&format!("{byte:02x}"));
+    for byte in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{byte:02x}");
     }
     out
 }
@@ -1137,5 +1181,81 @@ mod tests {
         assert_eq!(serialized.matches("\"click_feedback\":").count(), 1);
         assert_eq!(serialized.matches("\"watcher\":").count(), 1);
         assert_eq!(serialized.matches("\"update\":").count(), 1);
+    }
+
+    #[test]
+    fn redacted_and_restore_redacted_secrets_covers_all_14_secret_fields() {
+        let mut original = ConfigV2::default();
+        original.llm.direct.api_key = "secret-sentinel-01".into();
+        original.llm.agent.auth_token = "secret-sentinel-02".into();
+        original.agent_control.auth_token = "secret-sentinel-03".into();
+        original.tts.api_key = "secret-sentinel-04".into();
+        original.vision.api_key = "secret-sentinel-05".into();
+        original.voice_input.asr.api_key = "secret-sentinel-06".into();
+        original.onebot.forward_ws.access_token = "secret-sentinel-07".into();
+        original.onebot.reverse_ws.access_token = "secret-sentinel-08".into();
+        original.onebot.http_api.access_token = "secret-sentinel-09".into();
+        original.onebot.http_post.access_token = "secret-sentinel-10".into();
+        original.onebot.hub.access_token = "secret-sentinel-11".into();
+        original.onebot.hub.push_token = "secret-sentinel-12".into();
+        original.memory.sleep_consolidation.model_override.api_key = "secret-sentinel-13".into();
+        original.memory.embedding.api_key = "secret-sentinel-14".into();
+
+        let redacted = original.redacted();
+        let red_json = serde_json::to_string(&redacted).unwrap();
+        assert!(
+            !red_json.contains("secret-sentinel-"),
+            "redacted JSON leaked a plaintext secret: {red_json}"
+        );
+        assert_eq!(redacted.memory.sleep_consolidation.model_override.api_key, "***");
+        assert_eq!(redacted.memory.embedding.api_key, "***");
+
+        let mut roundtrip: ConfigV2 = serde_json::from_str(&red_json).unwrap();
+        roundtrip.restore_redacted_secrets(&original);
+        assert_eq!(roundtrip, original);
+    }
+
+    #[test]
+    fn generate_hex_id_uses_csprng_and_formats_exact_length() {
+        let a = generate_hex_id(24);
+        let b = generate_hex_id(24);
+        assert_eq!(a.len(), 48);
+        assert_eq!(b.len(), 48);
+        assert!(a.chars().all(|c| c.is_ascii_hexdigit()));
+        assert_ne!(a, b);
+    }
+
+    #[test]
+    fn portable_data_dir_avoids_cargo_target_output_dirs() {
+        let base = temp_dir("portable_target_guard");
+        let target_release = base.join("target").join("release");
+        let target_triple_debug = base
+            .join("target")
+            .join("x86_64-pc-windows-msvc")
+            .join("debug");
+        let portable_install = base.join("MeaPet-Portable");
+        let fallback = base.join("appdata_fallback");
+        fs::create_dir_all(&target_release).unwrap();
+        fs::create_dir_all(&target_triple_debug).unwrap();
+        fs::create_dir_all(&portable_install).unwrap();
+
+        assert!(is_cargo_target_output_dir(&target_release));
+        assert!(is_cargo_target_output_dir(&target_triple_debug));
+        assert!(!is_cargo_target_output_dir(&portable_install));
+
+        assert_eq!(
+            resolve_portable_data_dir_with(Some(&target_release), fallback.clone()),
+            fallback
+        );
+        assert_eq!(
+            resolve_portable_data_dir_with(Some(&target_triple_debug), fallback.clone()),
+            fallback
+        );
+        assert_eq!(
+            resolve_portable_data_dir_with(Some(&portable_install), fallback.clone()),
+            portable_install
+        );
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

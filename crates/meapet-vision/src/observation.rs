@@ -25,7 +25,12 @@ impl VisionObservation {
     }
 
     /// Formats a safe prompt block telling the main LLM the observation may be incomplete.
+    /// Enforces redaction when `self.sensitive` is true so sensitive screen details never leak.
     pub fn to_prompt_context(&self) -> String {
+        if self.sensitive {
+            return "以下为中转视觉模型反馈：检测到疑似隐私或敏感画面，具体内容已脱敏隐藏，请勿追问或复述屏幕细节。"
+                .to_string();
+        }
         format!(
             "以下为中转视觉模型生成的有限屏幕观察摘要（可能不完整，请勿假装看见未提及的细节）：\n{}",
             self.to_json_compact()
@@ -52,14 +57,76 @@ fn strip_code_fence(raw: &str) -> &str {
     trimmed
 }
 
-/// Parses raw model output (JSON, fenced JSON, or plain fallback text) into a bounded [`VisionObservation`].
+/// Extracts an embedded ```json ... ``` fenced block or the first balanced top-level `{ ... }`
+/// JSON object substring when a VLM wraps JSON with explanatory prose.
+fn extract_embedded_json_object(raw: &str) -> Option<&str> {
+    if let Some(fence_start) = raw.find("```") {
+        let after = &raw[fence_start + 3..];
+        let body = after
+            .strip_prefix("json")
+            .or_else(|| after.strip_prefix("JSON"))
+            .unwrap_or(after);
+        if let Some(fence_end) = body.find("```") {
+            let inner = body[..fence_end].trim();
+            if inner.starts_with('{') && inner.ends_with('}') {
+                return Some(inner);
+            }
+        }
+    }
+
+    let bytes = raw.as_bytes();
+    let mut start: Option<usize> = None;
+    let mut depth: usize = 0;
+    let mut in_string = false;
+    let mut escaped = false;
+    for (idx, &b) in bytes.iter().enumerate() {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match b {
+            b'"' if start.is_some() => in_string = true,
+            b'{' => {
+                if start.is_none() {
+                    start = Some(idx);
+                }
+                depth += 1;
+            }
+            b'}' if start.is_some() => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return Some(&raw[start.unwrap()..=idx]);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Parses raw model output (JSON, fenced/embedded JSON, or plain fallback text) into a bounded
+/// [`VisionObservation`]. Unparseable plain-text fallback is fail-closed (`sensitive: true`).
 pub fn parse_vision_observation(raw: &str) -> Option<VisionObservation> {
     let stripped = strip_code_fence(raw);
     if stripped.is_empty() {
         return None;
     }
 
-    match serde_json::from_str::<Value>(stripped) {
+    let parsed = serde_json::from_str::<Value>(stripped).or_else(|orig_err| {
+        if let Some(candidate) = extract_embedded_json_object(stripped) {
+            serde_json::from_str::<Value>(candidate)
+        } else {
+            Err(orig_err)
+        }
+    });
+
+    match parsed {
         Ok(Value::Object(obj)) => {
             let summary = obj
                 .get("summary")
@@ -91,10 +158,11 @@ pub fn parse_vision_observation(raw: &str) -> Option<VisionObservation> {
                     }
                 }
             }
-            let sensitive = obj
-                .get("sensitive")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
+            let sensitive = match obj.get("sensitive") {
+                Some(Value::Bool(b)) => *b,
+                Some(Value::String(s)) => s.trim().eq_ignore_ascii_case("true"),
+                _ => false,
+            };
             Some(VisionObservation {
                 summary,
                 application,
@@ -105,14 +173,43 @@ pub fn parse_vision_observation(raw: &str) -> Option<VisionObservation> {
         }
         Ok(_) => None,
         Err(_) => {
+            // Fail-closed: if the VLM did not return structured JSON, mark as sensitive so
+            // Watcher / prompt-context redaction cannot be bypassed by prose wrapping.
             let summary = bounded_text(stripped, MAX_SUMMARY_CHARS);
             (!summary.is_empty()).then(|| VisionObservation {
                 summary,
                 application: String::new(),
                 activity: "unknown".to_string(),
                 notable_text: Vec::new(),
-                sensitive: false,
+                sensitive: true,
             })
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_embedded_json_with_preamble_and_preserves_sensitive_flag() {
+        let raw = "Here is the screen summary:\n```json\n{\"summary\":\"Banking portal\",\"application\":\"Chrome\",\"activity\":\"browsing\",\"notable_text\":[\"acct\"],\"sensitive\":true}\n```\nHope this helps!";
+        let obs = parse_vision_observation(raw).expect("extracts embedded fenced JSON");
+        assert_eq!(obs.summary, "Banking portal");
+        assert!(obs.sensitive);
+        let ctx = obs.to_prompt_context();
+        assert!(!ctx.contains("Banking portal"));
+        assert!(!ctx.contains("acct"));
+        assert!(ctx.contains("隐私"));
+    }
+
+    #[test]
+    fn plain_text_fallback_fails_closed_as_sensitive() {
+        let obs = parse_vision_observation("User has 1Password open with secret master key")
+            .expect("plain fallback");
+        assert!(obs.sensitive, "unstructured VLM fallback MUST fail-closed as sensitive");
+        let ctx = obs.to_prompt_context();
+        assert!(!ctx.contains("1Password"));
+        assert!(!ctx.contains("secret master key"));
     }
 }

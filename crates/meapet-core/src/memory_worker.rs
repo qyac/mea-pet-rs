@@ -57,13 +57,16 @@ pub fn build_consolidation_client(cfg: &ConfigV2) -> Result<(DirectClient, Strin
     }
 }
 
-/// Builds an optional Embedding client when `cfg.memory.embedding.enabled` is true.
-pub fn build_embedding_client(cfg: &ConfigV2) -> Option<(EmbeddingClient, String)> {
+/// Resolves `(base, api_key, protocol)` for the optional Embedding client.
+/// Never leaks `llm.direct.api_key` to a distinct `memory.embedding.api_base` host or Ollama.
+fn resolve_embedding_endpoint(cfg: &ConfigV2) -> Option<(String, String, EmbeddingProtocol)> {
     let emb = &cfg.memory.embedding;
     if !emb.enabled || emb.model.trim().is_empty() {
         return None;
     }
-    let base = if emb.api_base.trim().is_empty() {
+    let protocol = EmbeddingProtocol::parse(&emb.protocol);
+    let inherited_base = emb.api_base.trim().is_empty();
+    let base = if inherited_base {
         cfg.llm.direct.api_base.trim()
     } else {
         emb.api_base.trim()
@@ -71,13 +74,21 @@ pub fn build_embedding_client(cfg: &ConfigV2) -> Option<(EmbeddingClient, String
     if base.is_empty() {
         return None;
     }
-    let key = if emb.api_key.trim().is_empty() {
+    let key = if !emb.api_key.trim().is_empty() {
+        emb.resolved_api_key()
+    } else if inherited_base && protocol != EmbeddingProtocol::Ollama {
         cfg.llm.direct.resolved_api_key()
     } else {
-        emb.resolved_api_key()
+        String::new()
     };
-    let protocol = EmbeddingProtocol::parse(&emb.protocol);
-    let mut c = EmbeddingClientConfig::new(protocol, base, key, emb.model.trim()).ok()?;
+    Some((base.to_string(), key, protocol))
+}
+
+/// Builds an optional Embedding client when `cfg.memory.embedding.enabled` is true.
+pub fn build_embedding_client(cfg: &ConfigV2) -> Option<(EmbeddingClient, String)> {
+    let emb = &cfg.memory.embedding;
+    let (base, key, protocol) = resolve_embedding_endpoint(cfg)?;
+    let mut c = EmbeddingClientConfig::new(protocol, &base, key, emb.model.trim()).ok()?;
     c.timeout_seconds = emb.timeout_seconds.max(5);
     c.verify_tls = emb.verify_tls;
     c.ca_file = emb.ca_file.clone();
@@ -309,4 +320,40 @@ pub async fn trigger_consolidation_now(
         }
     }
     Ok(reports)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn embedding_key_does_not_leak_main_llm_key_to_distinct_host_or_ollama() {
+        let mut cfg = ConfigV2::default();
+        cfg.llm.direct.api_base = "https://api.openai.com/v1".to_string();
+        cfg.llm.direct.api_key = "sk-main-llm-secret".to_string();
+        cfg.memory.embedding.enabled = true;
+        cfg.memory.embedding.model = "text-embedding-3-small".to_string();
+
+        // 1. Same host (emb.api_base empty) + OpenAI -> inherits main LLM key
+        cfg.memory.embedding.protocol = "openai".to_string();
+        cfg.memory.embedding.api_base.clear();
+        cfg.memory.embedding.api_key.clear();
+        let (base, key, proto) = resolve_embedding_endpoint(&cfg).unwrap();
+        assert_eq!(base, "https://api.openai.com/v1");
+        assert_eq!(key, "sk-main-llm-secret");
+        assert_eq!(proto, EmbeddingProtocol::Openai);
+
+        // 2. Distinct host (custom emb.api_base) + empty emb.api_key -> NEVER leaks main LLM key
+        cfg.memory.embedding.api_base = "http://127.0.0.1:11434/v1".to_string();
+        let (base, key, _) = resolve_embedding_endpoint(&cfg).unwrap();
+        assert_eq!(base, "http://127.0.0.1:11434/v1");
+        assert!(key.is_empty(), "must not leak main LLM key to distinct host");
+
+        // 3. Ollama protocol even with empty emb.api_base -> NEVER leaks main LLM key
+        cfg.memory.embedding.protocol = "ollama".to_string();
+        cfg.memory.embedding.api_base.clear();
+        let (_, key, proto) = resolve_embedding_endpoint(&cfg).unwrap();
+        assert_eq!(proto, EmbeddingProtocol::Ollama);
+        assert!(key.is_empty(), "must not leak main LLM key to Ollama");
+    }
 }

@@ -107,7 +107,7 @@ pub fn endpoint_to_address(endpoint: &str) -> String {
         let base = std::env::var("XDG_RUNTIME_DIR")
             .ok()
             .filter(|v| !v.trim().is_empty())
-            .unwrap_or_else(|| "/tmp".to_string());
+            .unwrap_or_else(|| format!("/tmp/meapet-ipc-{}", unsafe { libc::geteuid() }));
         let trimmed = base.trim_end_matches('/');
         format!("{trimmed}/meapet-ipc-{clean}.sock")
     }
@@ -715,19 +715,31 @@ mod platform {
     use std::time::{Duration, Instant};
 
     use windows_sys::Win32::Foundation::{
-        CloseHandle, GetLastError, ERROR_BROKEN_PIPE, ERROR_FILE_NOT_FOUND, ERROR_IO_PENDING,
-        ERROR_NO_DATA, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, ERROR_PIPE_NOT_CONNECTED,
-        GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0, WAIT_TIMEOUT,
+        CloseHandle, GetLastError, LocalFree, ERROR_BROKEN_PIPE, ERROR_FILE_NOT_FOUND,
+        ERROR_INSUFFICIENT_BUFFER, ERROR_IO_PENDING, ERROR_NO_DATA, ERROR_PIPE_BUSY,
+        ERROR_PIPE_CONNECTED, ERROR_PIPE_NOT_CONNECTED, GENERIC_READ, GENERIC_WRITE, HANDLE,
+        HLOCAL, INVALID_HANDLE_VALUE, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    };
+    use windows_sys::Win32::Security::Authorization::{
+        ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
+        SDDL_REVISION_1,
+    };
+    use windows_sys::Win32::Security::{
+        GetTokenInformation, TokenUser, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES, TOKEN_QUERY,
+        TOKEN_USER,
     };
     use windows_sys::Win32::Storage::FileSystem::{
-        CreateFileW, ReadFile, WriteFile, FILE_FLAG_OVERLAPPED, OPEN_EXISTING, PIPE_ACCESS_DUPLEX,
+        CreateFileW, ReadFile, WriteFile, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED,
+        OPEN_EXISTING, PIPE_ACCESS_DUPLEX,
     };
     use windows_sys::Win32::System::Pipes::{
         ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, WaitNamedPipeW,
-        PIPE_READMODE_BYTE, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
+        PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE,
+        PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
     };
     use windows_sys::Win32::System::Threading::{
-        CreateEventW, SetEvent, WaitForMultipleObjects, INFINITE,
+        CreateEventW, GetCurrentProcess, OpenProcessToken, SetEvent, WaitForMultipleObjects,
+        INFINITE,
     };
     use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 
@@ -982,17 +994,124 @@ mod platform {
         }
     }
 
-    fn create_pipe_instance(wide_name: &[u16]) -> Result<OwnedHandle, IpcError> {
+    struct OwnerOnlySecurityDescriptor {
+        sd: PSECURITY_DESCRIPTOR,
+    }
+
+    impl Drop for OwnerOnlySecurityDescriptor {
+        fn drop(&mut self) {
+            if !self.sd.is_null() {
+                unsafe {
+                    LocalFree(self.sd as HLOCAL);
+                }
+                self.sd = ptr::null_mut();
+            }
+        }
+    }
+
+    fn current_user_sid_string() -> Result<String, IpcError> {
+        let mut token: HANDLE = ptr::null_mut();
+        let ok = unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) };
+        if ok == 0 || token.is_null() {
+            return Err(IpcError::Io(io::Error::last_os_error()));
+        }
+        let _token_guard = OwnedHandle {
+            raw: token,
+            is_server_pipe: false,
+        };
+
+        let mut needed: u32 = 0;
+        let probe = unsafe {
+            GetTokenInformation(token, TokenUser, ptr::null_mut(), 0, &mut needed)
+        };
+        if probe == 0 {
+            let err = unsafe { GetLastError() };
+            if err != ERROR_INSUFFICIENT_BUFFER || needed == 0 {
+                return Err(IpcError::Io(io::Error::from_raw_os_error(err as i32)));
+            }
+        }
+
+        // Allocate 8-byte aligned storage for TOKEN_USER + trailing SID bytes.
+        let mut aligned = vec![0u64; (needed as usize).div_ceil(8).max(1)];
+        let buf_bytes = (aligned.len() * std::mem::size_of::<u64>()) as u32;
+        let ok = unsafe {
+            GetTokenInformation(
+                token,
+                TokenUser,
+                aligned.as_mut_ptr().cast(),
+                buf_bytes,
+                &mut needed,
+            )
+        };
+        if ok == 0 {
+            return Err(IpcError::Io(io::Error::last_os_error()));
+        }
+
+        let token_user = unsafe { &*(aligned.as_ptr() as *const TOKEN_USER) };
+        let mut sid_w: *mut u16 = ptr::null_mut();
+        let converted = unsafe { ConvertSidToStringSidW(token_user.User.Sid, &mut sid_w) };
+        if converted == 0 || sid_w.is_null() {
+            return Err(IpcError::Io(io::Error::last_os_error()));
+        }
+
+        let mut len = 0usize;
+        unsafe {
+            while *sid_w.add(len) != 0 {
+                len += 1;
+            }
+            let slice = std::slice::from_raw_parts(sid_w, len);
+            let sid = String::from_utf16_lossy(slice);
+            LocalFree(sid_w as HLOCAL);
+            Ok(sid)
+        }
+    }
+
+    fn build_owner_only_security_descriptor() -> Result<OwnerOnlySecurityDescriptor, IpcError> {
+        let user_sid = current_user_sid_string()?;
+        // Protected DACL: grant full access strictly to current user, SYSTEM, and Administrators.
+        let sddl = format!("D:P(A;;GA;;;{user_sid})(A;;GA;;;SY)(A;;GA;;;BA)");
+        let sddl_w = encode_wide(&sddl);
+        let mut sd: PSECURITY_DESCRIPTOR = ptr::null_mut();
+        let ok = unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                sddl_w.as_ptr(),
+                SDDL_REVISION_1,
+                &mut sd,
+                ptr::null_mut(),
+            )
+        };
+        if ok == 0 || sd.is_null() {
+            return Err(IpcError::Io(io::Error::last_os_error()));
+        }
+        Ok(OwnerOnlySecurityDescriptor { sd })
+    }
+
+    fn create_pipe_instance(
+        wide_name: &[u16],
+        is_first_instance: bool,
+    ) -> Result<OwnedHandle, IpcError> {
+        let owner_sd = build_owner_only_security_descriptor()?;
+        let sa = SECURITY_ATTRIBUTES {
+            nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: owner_sd.sd,
+            bInheritHandle: 0,
+        };
+        let mut open_mode = PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED;
+        if is_first_instance {
+            open_mode |= FILE_FLAG_FIRST_PIPE_INSTANCE;
+        }
+        let pipe_mode =
+            PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS;
         let raw = unsafe {
             CreateNamedPipeW(
                 wide_name.as_ptr(),
-                PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
-                PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
+                open_mode,
+                pipe_mode,
                 PIPE_UNLIMITED_INSTANCES,
                 PIPE_BUF_SIZE,
                 PIPE_BUF_SIZE,
                 0,
-                ptr::null(),
+                &sa,
             )
         };
         if raw.is_null() || raw == INVALID_HANDLE_VALUE {
@@ -1013,9 +1132,10 @@ mod platform {
     impl TransportListener {
         pub(super) fn bind(address: &str) -> Result<Self, IpcError> {
             let wide_name = encode_wide(address);
-            // Synchronously create the first pipe instance before returning so clients
-            // connecting immediately after bind() never hit ERROR_FILE_NOT_FOUND.
-            let first = create_pipe_instance(&wide_name)?;
+            // Synchronously create the first pipe instance with FILE_FLAG_FIRST_PIPE_INSTANCE
+            // so clients connecting immediately after bind() never hit ERROR_FILE_NOT_FOUND
+            // and no other process can hijack or squat the same pipe name.
+            let first = create_pipe_instance(&wide_name, true)?;
             let connect_event = EventHandle::new_manual_reset()?;
             Ok(Self {
                 wide_name,
@@ -1033,7 +1153,7 @@ mod platform {
                 if let Some(h) = first.take() {
                     h
                 } else {
-                    create_pipe_instance(&self.wide_name)?
+                    create_pipe_instance(&self.wide_name, false)?
                 }
             };
 
@@ -1251,12 +1371,58 @@ mod platform {
 
     impl TransportListener {
         pub(super) fn bind(address: &str) -> Result<Self, IpcError> {
+            use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+
             let path = PathBuf::from(address);
-            if path.exists() {
-                let _ = fs::remove_file(&path);
+            let euid = unsafe { libc::geteuid() };
+            if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+                if !parent.exists() {
+                    let mut builder = fs::DirBuilder::new();
+                    builder.recursive(true).mode(0o700);
+                    builder.create(parent)?;
+                }
+                let meta = fs::symlink_metadata(parent)?;
+                if !meta.file_type().is_dir() || meta.file_type().is_symlink() {
+                    return Err(IpcError::Io(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        format!("IPC parent '{}' is not a real directory", parent.display()),
+                    )));
+                }
+                if meta.uid() != euid {
+                    return Err(IpcError::Io(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        format!(
+                            "IPC directory '{}' is not owned by current user",
+                            parent.display()
+                        ),
+                    )));
+                }
+                if meta.mode() & 0o077 != 0 {
+                    fs::set_permissions(parent, fs::Permissions::from_mode(0o700))?;
+                    let rechecked = fs::symlink_metadata(parent)?;
+                    if rechecked.uid() != euid || (rechecked.mode() & 0o077 != 0) {
+                        return Err(IpcError::Io(io::Error::new(
+                            io::ErrorKind::PermissionDenied,
+                            format!(
+                                "IPC directory '{}' must be restricted to mode 0700",
+                                parent.display()
+                            ),
+                        )));
+                    }
+                }
+            }
+
+            if let Ok(meta) = fs::symlink_metadata(&path) {
+                if meta.file_type().is_symlink() {
+                    return Err(IpcError::Io(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        format!("refusing to unlink symlink at IPC path '{}'", path.display()),
+                    )));
+                }
+                fs::remove_file(&path)?;
             }
             let listener = UnixListener::bind(&path)?;
-            let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
             listener.set_nonblocking(true)?;
             Ok(Self { path, listener })
         }
@@ -1504,5 +1670,18 @@ mod tests {
 
         drop(client2);
         drop(server);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_named_pipe_rejects_duplicate_server_bind() {
+        let ep = format!("meapet-dup-bind-{}-{}", std::process::id(), 1);
+        let server1 = IpcServer::bind(&ep, |req| make_pong(&req)).expect("first bind succeeds");
+        let dup = IpcServer::bind(&ep, |req| make_pong(&req));
+        assert!(
+            dup.is_err(),
+            "FILE_FLAG_FIRST_PIPE_INSTANCE must prevent duplicate pipe bind on '{ep}'"
+        );
+        drop(server1);
     }
 }

@@ -26,10 +26,11 @@ mod imp {
     impl NativeLibrary {
         pub fn open(path: &Path) -> Result<Self, String> {
             let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+            // Never pass flags = 0 (which searches CWD and enables CWE-427 DLL hijacking).
             let flags = if path.is_absolute() {
                 LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS
             } else {
-                0
+                LOAD_LIBRARY_SEARCH_DEFAULT_DIRS
             };
             let module = unsafe { LoadLibraryExW(wide.as_ptr(), ptr::null_mut(), flags) };
             if module.is_null() {
@@ -125,7 +126,15 @@ pub fn default_sherpa_candidates(explicit: Option<&Path>) -> Vec<PathBuf> {
         out.push(PathBuf::from(env_path));
     }
     #[cfg(target_os = "windows")]
-    out.push(PathBuf::from("sherpa-onnx-c-api.dll"));
+    {
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(exe_dir) = exe.parent() {
+                out.push(exe_dir.join("sherpa-onnx-c-api.dll"));
+                out.push(exe_dir.join("sherpa-onnx").join("sherpa-onnx-c-api.dll"));
+            }
+        }
+        out.push(PathBuf::from("sherpa-onnx-c-api.dll"));
+    }
     #[cfg(target_os = "linux")]
     out.push(PathBuf::from("libsherpa-onnx-c-api.so"));
     #[cfg(target_os = "macos")]
@@ -133,18 +142,31 @@ pub fn default_sherpa_candidates(explicit: Option<&Path>) -> Vec<PathBuf> {
     out
 }
 
+fn resolve_candidate_open_path(candidate: &Path) -> Option<(PathBuf, bool)> {
+    let has_dir = candidate.components().count() > 1;
+    if has_dir {
+        if !candidate.is_file() {
+            return None;
+        }
+        let canonical = candidate.canonicalize().unwrap_or_else(|_| candidate.to_path_buf());
+        Some((canonical, true))
+    } else {
+        // NEVER canonicalize a bare filename against CWD (prevents Windows CWE-427 DLL hijacking).
+        Some((candidate.to_path_buf(), false))
+    }
+}
+
 pub fn probe_sherpa_library(explicit: Option<&Path>) -> Result<(NativeLibrary, PathBuf), (Vec<String>, Option<String>)> {
     let candidates = default_sherpa_candidates(explicit);
     let mut searched = Vec::new();
     for c in &candidates {
         searched.push(c.display().to_string());
-        if c.components().count() > 1 && !c.is_file() {
+        let Some((path, explicit_file_exists)) = resolve_candidate_open_path(c) else {
             continue;
-        }
-        let path = c.canonicalize().unwrap_or_else(|_| c.clone());
+        };
         match NativeLibrary::open(&path) {
             Ok(lib) => return Ok((lib, c.clone())),
-            Err(reason) if c.is_file() => return Err((searched, Some(reason))),
+            Err(reason) if explicit_file_exists => return Err((searched, Some(reason))),
             Err(_) => continue,
         }
     }
@@ -159,4 +181,19 @@ pub fn has_symbol(lib: &NativeLibrary, name: &str) -> bool {
 #[allow(dead_code)]
 pub fn raw_symbol(lib: &NativeLibrary, name: &str) -> Option<*const c_void> {
     lib.symbol(name)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bare_sherpa_name_is_never_canonicalized_against_cwd() {
+        let bare = Path::new("Cargo.toml");
+        let (resolved, explicit_file_exists) =
+            resolve_candidate_open_path(bare).expect("bare name stays bare");
+        assert_eq!(resolved, PathBuf::from("Cargo.toml"));
+        assert!(!resolved.is_absolute());
+        assert!(!explicit_file_exists);
+    }
 }

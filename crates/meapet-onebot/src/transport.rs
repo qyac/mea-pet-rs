@@ -2,15 +2,18 @@
 //! constant-time authentication, and streaming 8 MiB body limit.
 
 use std::collections::HashMap;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait_like::BoxFuture;
+use axum::http::header::{CONTENT_TYPE, HOST, ORIGIN};
 use axum::http::HeaderMap;
 use serde_json::{json, Map, Value};
 use subtle::ConstantTimeEq;
 use tokio::sync::{mpsc, oneshot};
+use url::Url;
 
 use crate::protocol::ApiResponse;
 
@@ -54,6 +57,129 @@ pub fn verify_onebot_auth(expected: &str, headers: &HeaderMap, query: Option<&st
         }
         _ => false,
     }
+}
+
+fn parse_host_and_port(raw_host: &str) -> Option<(&str, Option<u16>)> {
+    let h = raw_host.trim();
+    if h.is_empty() || h.contains('/') || h.contains('@') || h.chars().any(char::is_whitespace) {
+        return None;
+    }
+    if let Some(rest) = h.strip_prefix('[') {
+        let close = rest.find(']')?;
+        let ip = &rest[..close];
+        let tail = &rest[close + 1..];
+        if tail.is_empty() {
+            Some((ip, None))
+        } else if let Some(p) = tail.strip_prefix(':') {
+            Some((ip, Some(p.parse::<u16>().ok()?)))
+        } else {
+            None
+        }
+    } else if let Some((host, p)) = h.rsplit_once(':') {
+        if host.is_empty() || host.contains(':') {
+            return None;
+        }
+        Some((host, Some(p.parse::<u16>().ok()?)))
+    } else {
+        Some((h, None))
+    }
+}
+
+fn host_matches_listener(host: &str, listen_addr: SocketAddr, is_loopback: bool) -> bool {
+    let clean = host.trim().trim_start_matches('[').trim_end_matches(']');
+    if is_loopback {
+        if clean.eq_ignore_ascii_case("localhost") {
+            return true;
+        }
+        if let Ok(ip) = clean.parse::<IpAddr>() {
+            return ip.is_loopback();
+        }
+        return false;
+    }
+    if listen_addr.ip().is_unspecified() {
+        return !clean.is_empty();
+    }
+    clean
+        .parse::<IpAddr>()
+        .map(|ip| ip == listen_addr.ip())
+        .unwrap_or(false)
+}
+
+/// Validates HTTP `Host` header against the bound OneBot listener (blocks DNS rebinding).
+pub fn verify_onebot_host_header(
+    headers: &HeaderMap,
+    listen_addr: SocketAddr,
+    is_loopback: bool,
+) -> bool {
+    let mut vals = headers.get_all(HOST).iter();
+    let Some(first) = vals.next() else {
+        return false;
+    };
+    if vals.next().is_some() {
+        return false;
+    }
+    let Ok(raw) = first.to_str() else {
+        return false;
+    };
+    let Some((host, port_opt)) = parse_host_and_port(raw) else {
+        return false;
+    };
+    let port = port_opt.unwrap_or(80);
+    if port != listen_addr.port() {
+        return false;
+    }
+    host_matches_listener(host, listen_addr, is_loopback)
+}
+
+/// Validates optional browser `Origin` header (blocks Cross-Site WebSocket Hijacking & CSRF).
+/// Non-browser OneBot clients omit `Origin` and pass; if `Origin` is present, it must match
+/// the exact bound listener host and port.
+pub fn verify_onebot_origin_header(
+    headers: &HeaderMap,
+    listen_addr: SocketAddr,
+    is_loopback: bool,
+) -> bool {
+    let mut vals = headers.get_all(ORIGIN).iter();
+    let Some(first) = vals.next() else {
+        return true;
+    };
+    if vals.next().is_some() {
+        return false;
+    }
+    let Ok(raw) = first.to_str() else {
+        return false;
+    };
+    let Ok(parsed) = Url::parse(raw.trim()) else {
+        return false;
+    };
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return false;
+    }
+    if !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+        || !matches!(parsed.path(), "" | "/")
+    {
+        return false;
+    }
+    if parsed.port_or_known_default() != Some(listen_addr.port()) {
+        return false;
+    }
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    host_matches_listener(host, listen_addr, is_loopback)
+}
+
+/// Requires `Content-Type: application/json` (allowing parameters such as `; charset=utf-8`)
+/// on OneBot HTTP POST endpoints to block CORS-simple `text/plain` / form CSRF attacks.
+pub fn verify_json_content_type(headers: &HeaderMap) -> bool {
+    let Some(raw) = headers.get(CONTENT_TYPE).and_then(|v| v.to_str().ok()) else {
+        return false;
+    };
+    let media_type = raw.split(';').next().unwrap_or("").trim();
+    media_type.eq_ignore_ascii_case("application/json")
 }
 
 /// Abstract upstream OneBot API sender (HTTP API, Forward WS, or Reverse WS).

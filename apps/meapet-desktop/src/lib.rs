@@ -8,14 +8,15 @@ pub mod context_menu;
 pub mod region_select;
 pub mod tray;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use meapet_config::{
-    clamp_position_to_work_areas, load_pet_window_state, save_pet_window_state,
-    state_path_for_config, PetWindowState, ScreenRect, PET_WINDOW_STATE_FILENAME,
+    clamp_position_to_work_areas, load_pet_window_state, parse_or_migrate_value,
+    resolve_default_data_dir, save_pet_window_state, state_path_for_config, CharacterConfig,
+    ConfigV2, Live2dConfig, PetWindowState, ScreenRect, PET_WINDOW_STATE_FILENAME,
 };
 use meapet_core::{run_cli_doctor, AppRuntime, RuntimeEvent, RuntimeOptions};
 use meapet_pet_window::interaction::{PetEvent, PointerButton};
@@ -29,6 +30,307 @@ use meapet_vision::{CaptureScope, ConsentOutcome, ConsentPrompter, ConsentReques
 use crate::bubble::{PetAnchor, SpeechBubbleHost};
 use crate::context_menu::{show_pet_context_menu, ContextMenuAction, ContextMenuState};
 use crate::tray::{DesktopTray, TrayAction};
+
+/// Built-in zero-dependency transparent fallback mascot PNG (256x256, MIT-licensed).
+/// Used only when neither `--sprite`/`--live2d` nor external `sprites/` / `live2d/` assets are found.
+const EMBEDDED_DEFAULT_PET_PNG: &[u8] = include_bytes!("../assets/default_pet.png");
+
+const DEFAULT_SPRITE_WIDTH_PX: u32 = 280;
+const DEFAULT_EMBEDDED_WIDTH_PX: u32 = 240;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ResolvedLaunchAssets {
+    live2d_model_path: Option<PathBuf>,
+    sprite_path: Option<PathBuf>,
+    used_embedded_fallback: bool,
+}
+
+/// Read-only peek at `config_path` (without mutating disk or creating backups) so GUI asset
+/// discovery can run before `AppRuntime::start` and report the true initial renderer name.
+fn peek_config_read_only(config_path: Option<&Path>) -> ConfigV2 {
+    let Some(path) = config_path else {
+        return ConfigV2::default();
+    };
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return ConfigV2::default();
+    };
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return ConfigV2::default();
+    };
+    parse_or_migrate_value(val)
+        .map(|m| m.config)
+        .unwrap_or_default()
+}
+
+fn push_unique_dir(roots: &mut Vec<PathBuf>, dir: PathBuf) {
+    if !dir.as_os_str().is_empty() && !roots.iter().any(|existing| existing == &dir) {
+        roots.push(dir);
+    }
+}
+
+/// Collects candidate asset root directories in priority order:
+/// 1. Config / portable data directory
+/// 2. Executable directory
+/// 3. Current working directory
+/// 4. Workspace root when running directly from `target/debug` or `target/release`
+fn collect_asset_search_roots(
+    config_dir: Option<&Path>,
+    exe_path: Option<&Path>,
+    cwd: Option<&Path>,
+) -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    if let Some(d) = config_dir {
+        push_unique_dir(&mut roots, d.to_path_buf());
+    }
+    if let Some(exe_dir) = exe_path.and_then(Path::parent) {
+        push_unique_dir(&mut roots, exe_dir.to_path_buf());
+        if let Some(target_dir) = exe_dir.parent() {
+            if target_dir
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(|n| n.eq_ignore_ascii_case("target"))
+                .unwrap_or(false)
+            {
+                if let Some(workspace_root) = target_dir.parent() {
+                    push_unique_dir(&mut roots, workspace_root.to_path_buf());
+                }
+            }
+        }
+    }
+    if let Some(d) = cwd {
+        push_unique_dir(&mut roots, d.to_path_buf());
+    }
+    roots
+}
+
+fn resolve_relative_or_abs(base: &Path, raw: &str) -> PathBuf {
+    let trimmed = raw.trim();
+    let p = Path::new(trimmed);
+    if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        base.join(p)
+    }
+}
+
+fn is_supported_sprite_file(path: &Path) -> bool {
+    path.is_file()
+        && path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.eq_ignore_ascii_case("webp") || e.eq_ignore_ascii_case("png"))
+            .unwrap_or(false)
+}
+
+fn discover_sprite_in_dir(dir: &Path, character: &CharacterConfig) -> Option<PathBuf> {
+    if !dir.is_dir() {
+        return None;
+    }
+    let outfit = character.default_outfit.trim();
+    let direction = character.default_direction.trim();
+
+    // 1. Exact upstream MeaPet default sprite (e.g. `mea01A_001.webp` / `.png`)
+    if !outfit.is_empty() && !direction.is_empty() {
+        for ext in ["webp", "png"] {
+            let exact = dir.join(format!("mea{outfit}{direction}_001.{ext}"));
+            if exact.is_file() {
+                return Some(exact);
+            }
+        }
+    }
+
+    let mut files: Vec<PathBuf> = std::fs::read_dir(dir)
+        .ok()?
+        .filter_map(|entry| entry.ok().map(|e| e.path()))
+        .filter(|p| is_supported_sprite_file(p))
+        .collect();
+    files.sort();
+    if files.is_empty() {
+        return None;
+    }
+
+    // 2. Prefix match `mea{outfit}{direction}_`
+    if !outfit.is_empty() && !direction.is_empty() {
+        let prefix = format!("mea{outfit}{direction}_").to_ascii_lowercase();
+        if let Some(found) = files.iter().find(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .map(|n| n.to_ascii_lowercase().starts_with(&prefix))
+                .unwrap_or(false)
+        }) {
+            return Some(found.clone());
+        }
+    }
+
+    // 3. Outfit prefix match `mea{outfit}`
+    if !outfit.is_empty() {
+        let prefix = format!("mea{outfit}").to_ascii_lowercase();
+        if let Some(found) = files.iter().find(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .map(|n| n.to_ascii_lowercase().starts_with(&prefix))
+                .unwrap_or(false)
+        }) {
+            return Some(found.clone());
+        }
+    }
+
+    // 4. First deterministic PNG/WebP sprite in directory
+    files.into_iter().next()
+}
+
+fn discover_live2d_in_dir(dir: &Path) -> Option<PathBuf> {
+    if dir.is_file() {
+        let is_model = dir
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(|n| n.to_ascii_lowercase().ends_with(".model3.json"))
+            .unwrap_or(false);
+        return if is_model { Some(dir.to_path_buf()) } else { None };
+    }
+    if !dir.is_dir() {
+        return None;
+    }
+
+    let direct_mea = dir.join("mea.model3.json");
+    if direct_mea.is_file() {
+        return Some(direct_mea);
+    }
+
+    let mut direct_models: Vec<PathBuf> = Vec::new();
+    let mut subdirs: Vec<PathBuf> = Vec::new();
+    for entry in std::fs::read_dir(dir).ok()?.flatten() {
+        let path = entry.path();
+        if path.is_file()
+            && path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(|n| n.to_ascii_lowercase().ends_with(".model3.json"))
+                .unwrap_or(false)
+        {
+            direct_models.push(path);
+        } else if path.is_dir() {
+            subdirs.push(path);
+        }
+    }
+    direct_models.sort();
+    if let Some(found) = direct_models.into_iter().next() {
+        return Some(found);
+    }
+
+    subdirs.sort();
+    for sub in subdirs {
+        let sub_mea = sub.join("mea.model3.json");
+        if sub_mea.is_file() {
+            return Some(sub_mea);
+        }
+        let mut nested: Vec<PathBuf> = std::fs::read_dir(&sub)
+            .ok()
+            .into_iter()
+            .flatten()
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| {
+                p.is_file()
+                    && p.file_name()
+                        .and_then(|n| n.to_str())
+                        .map(|n| n.to_ascii_lowercase().ends_with(".model3.json"))
+                        .unwrap_or(false)
+            })
+            .collect();
+        nested.sort();
+        if let Some(found) = nested.into_iter().next() {
+            return Some(found);
+        }
+    }
+    None
+}
+
+fn discover_sprite(character: &CharacterConfig, search_roots: &[PathBuf]) -> Option<PathBuf> {
+    for root in search_roots {
+        if !character.sprite_dir.trim().is_empty() {
+            let configured = resolve_relative_or_abs(root, &character.sprite_dir);
+            if let Some(found) = discover_sprite_in_dir(&configured, character) {
+                return Some(found);
+            }
+        }
+        let default_dir = root.join("sprites");
+        if let Some(found) = discover_sprite_in_dir(&default_dir, character) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+fn discover_live2d_model(live2d: &Live2dConfig, search_roots: &[PathBuf]) -> Option<PathBuf> {
+    for root in search_roots {
+        if !live2d.model_dir.trim().is_empty() {
+            let configured = resolve_relative_or_abs(root, &live2d.model_dir);
+            if let Some(found) = discover_live2d_in_dir(&configured) {
+                return Some(found);
+            }
+        }
+        for rel in ["live2d/model/mea_live2d", "live2d/model"] {
+            let candidate = root.join(rel);
+            if let Some(found) = discover_live2d_in_dir(&candidate) {
+                return Some(found);
+            }
+        }
+    }
+    None
+}
+
+fn resolve_launch_assets(
+    cli: &DesktopCliConfig,
+    cfg: &ConfigV2,
+    search_roots: &[PathBuf],
+    live2d_compiled: bool,
+) -> ResolvedLaunchAssets {
+    // 1. Explicit CLI override always wins
+    if cli.live2d_model_path.is_some() || cli.sprite_path.is_some() {
+        let fallback_sprite = cli
+            .sprite_path
+            .clone()
+            .or_else(|| discover_sprite(&cfg.character, search_roots));
+        return ResolvedLaunchAssets {
+            live2d_model_path: cli.live2d_model_path.clone(),
+            sprite_path: fallback_sprite,
+            used_embedded_fallback: false,
+        };
+    }
+
+    // 2. Auto-discover external upstream sprites & Live2D models
+    let discovered_sprite = discover_sprite(&cfg.character, search_roots);
+    let discovered_live2d = if live2d_compiled {
+        discover_live2d_model(&cfg.live2d, search_roots)
+    } else {
+        None
+    };
+
+    if let Some(model) = discovered_live2d {
+        if cfg.live2d.enabled || discovered_sprite.is_none() {
+            return ResolvedLaunchAssets {
+                live2d_model_path: Some(model),
+                sprite_path: discovered_sprite,
+                used_embedded_fallback: false,
+            };
+        }
+    }
+
+    if let Some(sprite) = discovered_sprite {
+        return ResolvedLaunchAssets {
+            live2d_model_path: None,
+            sprite_path: Some(sprite),
+            used_embedded_fallback: false,
+        };
+    }
+
+    // 3. Zero-asset embedded fallback so double-click always opens a working pet window
+    ResolvedLaunchAssets {
+        live2d_model_path: None,
+        sprite_path: None,
+        used_embedded_fallback: true,
+    }
+}
 
 /// Parsed CLI options for `meapet-desktop`.
 #[derive(Clone, Debug, Default)]
@@ -50,22 +352,29 @@ pub struct DesktopCliConfig {
 
 pub fn print_usage() {
     eprintln!(
-        "meapet-desktop — MeaPet Phase 1 MVP Desktop Host\n\
+        "meapet-desktop — MeaPet Native Desktop Pet Host\n\
          \n\
          USAGE:\n\
            meapet-desktop [OPTIONS]\n\
+         \n\
+         DEFAULT LAUNCH:\n\
+           Running with no flags launches the GUI pet window directly, auto-discovering\n\
+           external sprites (`sprites/`) and Live2D models (`live2d/model/`), or falling back\n\
+           to the built-in default mascot if no external assets are present.\n\
+           When `--config`/`--db` are omitted, data is stored in the portable install folder\n\
+           (or `%APPDATA%\\MeaPet` / XDG data dir when running from Cargo `target/`).\n\
          \n\
          OPTIONS:\n\
            --doctor                   Run unified honest diagnostics across config, memory, backend, MCP, TTS, and audio\n\
            --doctor-format <json|text> Output format for --doctor (default: json)\n\
            --headless                 Run AppRuntime + local IPC server without opening GUI windows\n\
            --config <PATH>            Path to config.json (auto-migrates v1 -> v2 with config.v1.bak.json)\n\
-           --db <PATH>                Path to mea_memory.db (Schema v6 compatible, auto-backs up before upgrade)\n\
+           --db <PATH>                Path to mea_memory.db (Schema v7 compatible, auto-backs up before upgrade)\n\
            --ipc-endpoint <NAME>      Local Named Pipe / Unix Socket IPC endpoint name\n\
            --sprite <PATH>            PNG/WebP sprite for native transparent pet window\n\
            --live2d <MODEL3.JSON>     Live2D model (requires --features live2d)\n\
            --panel-bin <PATH>         Explicit path to meapet-panel executable\n\
-           --width <PX>               Target pet window width\n\
+           --width <PX>               Target pet window width (overrides default scale/long-edge)\n\
            --fps <1-120>              Live2D animation FPS (default: 30)\n\
            --exit-after-ms <MS>       Exit cleanly after N milliseconds (smoke/automation helper)\n\
            --no-audio                 Disable audio output device initialization\n\
@@ -181,6 +490,15 @@ pub fn run_desktop(cli: DesktopCliConfig) -> Result<(), String> {
         .build()
         .map_err(|e| format!("failed to build tokio runtime: {e}"))?;
 
+    let mut cli = cli;
+    let default_data_dir = resolve_default_data_dir();
+    if cli.config_path.is_none() {
+        cli.config_path = Some(default_data_dir.join("config.json"));
+    }
+    if cli.db_path.is_none() {
+        cli.db_path = Some(default_data_dir.join("mea_memory.db"));
+    }
+
     if cli.doctor {
         let report = tokio_rt.block_on(run_cli_doctor(
             cli.config_path.as_deref(),
@@ -202,21 +520,49 @@ pub fn run_desktop(cli: DesktopCliConfig) -> Result<(), String> {
         return Ok(());
     }
 
-    let is_gui = !cli.headless && (cli.sprite_path.is_some() || cli.live2d_model_path.is_some());
+    let is_gui = !cli.headless;
+    let pre_assets = if is_gui {
+        let preview_cfg = peek_config_read_only(cli.config_path.as_deref());
+        let config_dir = cli
+            .config_path
+            .as_deref()
+            .and_then(Path::parent)
+            .filter(|p| !p.as_os_str().is_empty())
+            .or(Some(default_data_dir.as_path()));
+        let current_exe = std::env::current_exe().ok();
+        let cwd = std::env::current_dir().ok();
+        let search_roots =
+            collect_asset_search_roots(config_dir, current_exe.as_deref(), cwd.as_deref());
+        Some(resolve_launch_assets(
+            &cli,
+            &preview_cfg,
+            &search_roots,
+            cfg!(feature = "live2d"),
+        ))
+    } else {
+        None
+    };
+
     let vision_service = if is_gui {
         build_gui_vision_service()
     } else {
         Arc::new(VisionService::headless_default())
     };
 
+    let initial_renderer = if pre_assets
+        .as_ref()
+        .is_some_and(|a| a.live2d_model_path.is_some())
+        || cli.live2d_model_path.is_some()
+    {
+        "live2d"
+    } else {
+        "png"
+    };
+
     let rt_opts = RuntimeOptions {
         config_path: cli.config_path.clone(),
         memory_db_path: cli.db_path.clone(),
-        renderer_name: if cli.live2d_model_path.is_some() {
-            "live2d".to_string()
-        } else {
-            "png".to_string()
-        },
+        renderer_name: initial_renderer.to_string(),
         enable_audio_output: cli.enable_audio,
         vision_service: Some(vision_service),
         ..RuntimeOptions::headless_in_memory()
@@ -233,7 +579,13 @@ pub fn run_desktop(cli: DesktopCliConfig) -> Result<(), String> {
         return Ok(());
     }
 
-    run_gui_host(app_runtime, &tokio_rt, cli, &endpoint)
+    run_gui_host(
+        app_runtime,
+        &tokio_rt,
+        cli,
+        &endpoint,
+        Some(default_data_dir.as_path()),
+    )
 }
 
 /// Builds a GUI [`VisionService`] backed by a native per-shot privacy confirmation dialog
@@ -418,6 +770,7 @@ fn run_gui_host(
     tokio_rt: &tokio::runtime::Runtime,
     cli: DesktopCliConfig,
     endpoint: &str,
+    portable_data_dir: Option<&Path>,
 ) -> Result<(), String> {
     let bubble = Arc::new(SpeechBubbleHost::new(true));
     let control_slot: Arc<Mutex<Option<PetControlHandle>>> = Arc::new(Mutex::new(None));
@@ -581,11 +934,27 @@ fn run_gui_host(
         }
     });
 
-    let render_mode = if cli.live2d_model_path.is_some() {
+    let config_dir = cli
+        .config_path
+        .as_deref()
+        .and_then(Path::parent)
+        .filter(|p| !p.as_os_str().is_empty())
+        .or(portable_data_dir);
+    let current_exe = std::env::current_exe().ok();
+    let cwd = std::env::current_dir().ok();
+    let search_roots = collect_asset_search_roots(config_dir, current_exe.as_deref(), cwd.as_deref());
+    let assets = resolve_launch_assets(&cli, &initial_cfg, &search_roots, cfg!(feature = "live2d"));
+
+    let render_mode = if assets.live2d_model_path.is_some() {
         "live2d"
     } else {
         "sprite"
     };
+    runtime.set_renderer_name(if assets.live2d_model_path.is_some() {
+        "live2d"
+    } else {
+        "png"
+    });
     let gui_snap = Arc::new(Mutex::new(PetSnapshot {
         render_mode: render_mode.to_string(),
         standby_click_through: initial_standby,
@@ -612,12 +981,31 @@ fn run_gui_host(
         });
     }
 
-    let mut pet_cfg = if let Some(model) = cli.live2d_model_path {
-        PetWindowConfig::new_live2d(model, cli.sprite_path)
+    let display_scale = if initial_cfg.display.scale.is_finite() && initial_cfg.display.scale > 0.0
+    {
+        initial_cfg.display.scale
     } else {
-        PetWindowConfig::new(cli.sprite_path.expect("checked above"))
+        0.5
     };
-    pet_cfg.width = cli.width;
+    let mut pet_cfg = if let Some(model) = assets.live2d_model_path.clone() {
+        let mut cfg = PetWindowConfig::new_live2d(model, assets.sprite_path.clone());
+        if cfg.sprite_path.is_none() {
+            cfg.sprite_bytes = Some(EMBEDDED_DEFAULT_PET_PNG.to_vec());
+        }
+        cfg.scale = display_scale;
+        cfg.width = cli.width;
+        cfg
+    } else if let Some(sprite) = assets.sprite_path.clone() {
+        let mut cfg = PetWindowConfig::new(sprite);
+        cfg.scale = display_scale;
+        cfg.width = cli.width;
+        cfg
+    } else {
+        let mut cfg = PetWindowConfig::new_embedded_sprite(EMBEDDED_DEFAULT_PET_PNG.to_vec());
+        cfg.scale = 1.0;
+        cfg.width = cli.width.or(Some(DEFAULT_EMBEDDED_WIDTH_PX));
+        cfg
+    };
     pet_cfg.fps = cli.fps.unwrap_or(initial_cfg.display.fps);
     pet_cfg.size_factor = initial_size_factor;
     pet_cfg.live2d_viewport_scale = initial_cfg.live2d.scale.clamp(0.3, 3.0);
@@ -633,7 +1021,14 @@ fn run_gui_host(
                 height,
             })
             .collect();
-        let est_w = cli.width.unwrap_or(280);
+        let base_est_w = pet_cfg.width.unwrap_or(if assets.live2d_model_path.is_some() {
+            (600.0 * display_scale * (5.0 / 7.0)).round() as u32
+        } else {
+            DEFAULT_SPRITE_WIDTH_PX
+        });
+        let est_w = ((base_est_w as f32) * initial_size_factor)
+            .round()
+            .clamp(48.0, 2400.0) as u32;
         let est_h = ((est_w as f32) * 1.4).round() as u32;
         let clamped = clamp_position_to_work_areas(st.x, st.y, est_w, est_h, &areas);
         pet_cfg.initial_position = Some(clamped);
@@ -646,6 +1041,7 @@ fn run_gui_host(
     let rt_for_ipc = Arc::clone(&runtime);
     let rt_for_pet_ev = Arc::clone(&runtime);
     let rt_for_standby = Arc::clone(&runtime);
+    let rt_for_source = Arc::clone(&runtime);
     let ipc_ready_slot = Arc::clone(&ipc_slot);
     let ctrl_ready_slot = Arc::clone(&control_slot);
     let ctrl_for_pet_ev = Arc::clone(&control_slot);
@@ -656,9 +1052,14 @@ fn run_gui_host(
     let snap_for_ipc = Arc::clone(&gui_snap);
     let snap_for_pet_ev = Arc::clone(&gui_snap);
     let snap_for_standby = Arc::clone(&gui_snap);
+    let snap_for_source = Arc::clone(&gui_snap);
     let state_path_for_ev = window_state_path.clone();
     let state_path_for_standby = window_state_path.clone();
     let handle_for_pet_ev = tokio_rt.handle().clone();
+    let welcome_bubble_pending = Arc::new(AtomicBool::new(assets.used_embedded_fallback));
+    let welcome_bubble_for_source = Arc::clone(&welcome_bubble_pending);
+    let fallback_notice: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let fallback_notice_for_source = Arc::clone(&fallback_notice);
 
     let hooks = PetWindowHooks {
         on_ipc_ready: Some(Arc::new(move |server| {
@@ -666,6 +1067,27 @@ fn run_gui_host(
         })),
         on_control_ready: Some(Arc::new(move |ctrl| {
             *ctrl_ready_slot.lock().unwrap() = Some(ctrl);
+        })),
+        on_render_source_ready: Some(Arc::new(move |actual_mode, used_embedded, fallback_reason| {
+            {
+                let mut s = snap_for_source.lock().unwrap_or_else(|e| e.into_inner());
+                s.render_mode = actual_mode.to_string();
+            }
+            rt_for_source.set_renderer_name(if actual_mode == "live2d" {
+                "live2d"
+            } else {
+                "png"
+            });
+            if used_embedded || fallback_reason.is_some() {
+                if let Some(reason) = fallback_reason {
+                    *fallback_notice_for_source
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner()) = Some(format!(
+                        "Live2D 加载失败，已自动回退到静态形象（{reason}）。双击可打开控制面板检查模型配置。"
+                    ));
+                }
+                welcome_bubble_for_source.store(true, Ordering::Release);
+            }
         })),
         on_geometry_changed: Some(Arc::new(move |x, y, width, height| {
             {
@@ -679,6 +1101,16 @@ fn run_gui_host(
                 width,
                 height,
             });
+            if welcome_bubble_pending.swap(false, Ordering::AcqRel) {
+                let msg = fallback_notice
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .take()
+                    .unwrap_or_else(|| {
+                        "已使用内置默认形象启动～双击可打开控制面板，将立绘放入 sprites/ 或模型放入 live2d/model/ 即可自动加载。".to_string()
+                    });
+                bubble_for_geom.show(msg, "happy", Some(6000));
+            }
         })),
         on_standby_changed: Some(Arc::new(move |enabled| {
             rt_for_standby.set_standby(enabled);
@@ -1141,5 +1573,90 @@ mod tests {
         let _ = client.send_command_and_wait_reply(PanelCommand::Shutdown, Duration::from_secs(2));
         host_thread.join().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn asset_discovery_matches_upstream_sprite_live2d_and_embedded_fallback() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("meapet_assets_test_{stamp}"));
+        let sprites_dir = root.join("sprites");
+        let live2d_dir = root.join("live2d").join("model").join("mea_live2d");
+        std::fs::create_dir_all(&sprites_dir).unwrap();
+        std::fs::create_dir_all(&live2d_dir).unwrap();
+
+        let cli = DesktopCliConfig::default();
+        let mut cfg = ConfigV2::default();
+        let roots = vec![root.clone()];
+
+        // Empty dirs -> embedded fallback
+        let empty = resolve_launch_assets(&cli, &cfg, &roots, true);
+        assert!(empty.used_embedded_fallback);
+        assert!(empty.sprite_path.is_none());
+        assert!(empty.live2d_model_path.is_none());
+
+        // Add upstream sprites: prefers mea01A_001.webp over alphabetically earlier files
+        std::fs::write(sprites_dir.join("aaa_other.png"), b"x").unwrap();
+        std::fs::write(sprites_dir.join("mea01A_002.webp"), b"x").unwrap();
+        std::fs::write(sprites_dir.join("mea01A_001.webp"), b"x").unwrap();
+        let sprite_res = resolve_launch_assets(&cli, &cfg, &roots, true);
+        assert!(!sprite_res.used_embedded_fallback);
+        assert_eq!(
+            sprite_res.sprite_path.as_deref(),
+            Some(sprites_dir.join("mea01A_001.webp").as_path())
+        );
+        assert!(sprite_res.live2d_model_path.is_none());
+
+        // Add Live2D model: stays on sprite while live2d.enabled == false, switches when true
+        let model_file = live2d_dir.join("mea.model3.json");
+        std::fs::write(&model_file, b"{}").unwrap();
+        let still_sprite = resolve_launch_assets(&cli, &cfg, &roots, true);
+        assert!(still_sprite.live2d_model_path.is_none());
+
+        cfg.live2d.enabled = true;
+        let live2d_res = resolve_launch_assets(&cli, &cfg, &roots, true);
+        assert_eq!(live2d_res.live2d_model_path.as_deref(), Some(model_file.as_path()));
+        assert_eq!(
+            live2d_res.sprite_path.as_deref(),
+            Some(sprites_dir.join("mea01A_001.webp").as_path())
+        );
+
+        // If live2d feature not compiled, gracefully falls back to sprite
+        let no_l2d_build = resolve_launch_assets(&cli, &cfg, &roots, false);
+        assert!(no_l2d_build.live2d_model_path.is_none());
+        assert_eq!(
+            no_l2d_build.sprite_path.as_deref(),
+            Some(sprites_dir.join("mea01A_001.webp").as_path())
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn portable_data_dir_avoids_target_and_collects_workspace_root() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let base = std::env::temp_dir().join(format!("meapet_portable_test_{stamp}"));
+        let fallback = base.join("fallback");
+        let target_release = base.join("target").join("release");
+        std::fs::create_dir_all(&target_release).unwrap();
+
+        let chosen_portable =
+            meapet_config::resolve_portable_data_dir_with(Some(&base), fallback.clone());
+        assert_eq!(chosen_portable, base);
+
+        let chosen_target =
+            meapet_config::resolve_portable_data_dir_with(Some(&target_release), fallback.clone());
+        assert_eq!(chosen_target, fallback);
+
+        let exe = target_release.join("meapet-desktop.exe");
+        let roots = collect_asset_search_roots(Some(&fallback), Some(&exe), None);
+        assert!(roots.contains(&base), "expected workspace root in search roots: {roots:?}");
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
