@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 pub const DEFAULT_RELEASE_PAGE_URL: &str =
-    "https://github.com/NekoHome-Studio/mea-pet-public/releases/latest";
+    "https://github.com/suan-11/mea-pet-rs/releases/latest";
 const CHECK_TIMEOUT_SECS: u64 = 10;
 const NOTES_DISPLAY_LIMIT: usize = 800;
 

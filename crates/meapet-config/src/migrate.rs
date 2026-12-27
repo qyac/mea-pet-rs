@@ -92,8 +92,11 @@ pub fn parse_or_migrate_value(value: Value) -> Result<MigrationOutcome, String> 
         .unwrap_or(1);
 
     if schema_version >= SCHEMA_VERSION_V2 as u64 {
-        let config: ConfigV2 = serde_json::from_value(Value::Object(root.clone()))
+        let mut config: ConfigV2 = serde_json::from_value(Value::Object(root.clone()))
             .map_err(|e| format!("failed to parse ConfigV2: {e}"))?;
+        if matches!(config.tts.engine.as_str(), "vits" | "vits_subprocess") {
+            config.tts.engine = "vits_onnx".into();
+        }
         return Ok(MigrationOutcome {
             config,
             migrated_from_v1: false,
@@ -316,7 +319,7 @@ pub fn parse_or_migrate_value(value: Value) -> Result<MigrationOutcome, String> 
                 "mimo" => "mimo".to_string(),
                 "onnx" | "onnx_local" | "sherpa" | "sherpa_onnx" => "sherpa_onnx".to_string(),
                 "gpt_sovits" | "gsv" => "gpt_sovits".to_string(),
-                "vits" | "vits_subprocess" => "vits_subprocess".to_string(),
+                "vits" | "vits_subprocess" => "vits_onnx".to_string(),
                 "disabled" | "none" | "off" => "disabled".to_string(),
                 other => other.to_string(),
             };
@@ -366,8 +369,8 @@ pub fn parse_or_migrate_value(value: Value) -> Result<MigrationOutcome, String> 
         if let Some(v) = u64_field(tts_obj, "onnx_num_threads") {
             tts.onnx_num_threads = (v as i32).clamp(1, 16);
         }
-        if let Some(v) = str_field_allow_empty(tts_obj, "vits_python") {
-            tts.vits_python = v;
+        if let Some(v) = str_field(tts_obj, "vits_model_dir") {
+            tts.vits_model_dir = v;
         }
         if let Some(v) = str_field_allow_empty(tts_obj, "vits_model") {
             tts.vits_model = v;
@@ -378,26 +381,37 @@ pub fn parse_or_migrate_value(value: Value) -> Result<MigrationOutcome, String> 
         if let Some(v) = str_field_allow_empty(tts_obj, "vits_speaker") {
             tts.vits_speaker = v;
         }
-        if let Some(v) = str_field_allow_empty(tts_obj, "gsv_python") {
-            tts.gsv_python = v;
+        if let Some(v) = u64_field(tts_obj, "gsv_top_k").or_else(|| u64_field(tts_obj, "top_k")) {
+            tts.gsv_top_k = v.clamp(1, 1024) as u32;
         }
-        if let Some(v) = str_field_allow_empty(tts_obj, "gsv_script") {
-            tts.gsv_script = v;
+        if let Some(v) = f64_field(tts_obj, "gsv_top_p").or_else(|| f64_field(tts_obj, "top_p")) {
+            tts.gsv_top_p = v.clamp(0.01, 1.0) as f32;
+        }
+        if let Some(v) = f64_field(tts_obj, "gsv_temperature").or_else(|| f64_field(tts_obj, "temperature")) {
+            tts.gsv_temperature = v.clamp(0.01, 2.0) as f32;
         }
         if let Some(v) = str_field_allow_empty(tts_obj, "gsv_root") {
             tts.gsv_root = v;
         }
+        let legacy_weight = |dir: &str, file: &str| {
+            let name = str_field(tts_obj, file)?;
+            let base = str_field(tts_obj, dir).unwrap_or_default();
+            Some(std::path::Path::new(&base).join(name).display().to_string())
+        };
         if let Some(v) = str_field_allow_empty(tts_obj, "gsv_gpt_path")
             .or_else(|| str_field_allow_empty(tts_obj, "gpt_path"))
+            .or_else(|| legacy_weight("gpt_weights_dir", "gpt_model"))
         {
             tts.gsv_gpt_path = v;
         }
         if let Some(v) = str_field_allow_empty(tts_obj, "gsv_sovits_path")
             .or_else(|| str_field_allow_empty(tts_obj, "sovits_path"))
+            .or_else(|| legacy_weight("sovits_weights_dir", "sovits_model"))
         {
             tts.gsv_sovits_path = v;
         }
-        if let Some(v) = bool_field(tts_obj, "prefer_model_target_lang") {
+        if let Some(v) = bool_field(tts_obj, "prefer_model_target_lang")
+            .or_else(|| bool_field(tts_obj, "prefer_model_voice_translation")) {
             tts.translation.prefer_model_target_lang = v;
         }
         if let Some(v) = bool_field(tts_obj, "translate_when_unsupported") {
@@ -473,7 +487,9 @@ pub fn parse_or_migrate_value(value: Value) -> Result<MigrationOutcome, String> 
             l2d.model_dir = v;
         }
         if let Some(v) = f64_field(l2d_obj, "scale") {
-            l2d.scale = (v as f32).clamp(0.05, 2.0);
+            // Legacy scale is relative to the 7000px source canvas. The Rust
+            // viewport already fits that canvas into the desktop window.
+            l2d.scale = (v as f32 / 0.15).clamp(0.3, 3.0);
         }
         cfg.live2d = l2d;
     }

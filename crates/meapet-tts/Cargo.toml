@@ -1,6 +1,6 @@
 [package]
 name = "meapet-tts"
-description = "Headless TTS backends for MeaPet: MiMo cloud TTS, sherpa-onnx C API dynamic loader, external persistent vits_infer.py --serve subprocess, and unified TTS policy router."
+description = "Headless TTS backends for MeaPet: MiMo cloud TTS, sherpa-onnx C API dynamic loader, native ONNX VITS and GPT-SoVITS, and unified TTS policy router."
 version.workspace = true
 edition.workspace = true
 license.workspace = true

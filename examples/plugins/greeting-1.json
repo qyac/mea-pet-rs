@@ -1,0 +1,8 @@
+{
+  "api": 1,
+  "id": "greeting",
+  "version": "1.0.0",
+  "reactions": [
+    { "zone": "upper", "text": "欢迎回来！", "mood": "happy" }
+  ]
+}

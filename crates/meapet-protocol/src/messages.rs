@@ -147,6 +147,11 @@ pub enum PanelCommand {
     CheckUpdates,
     ListProviderPresets,
     ListVoicePacks,
+    ManagePlugin {
+        action: String,
+        plugin_id: String,
+        package: String,
+    },
     ListWindows,
     GetConfig,
     SaveConfig {

@@ -7,6 +7,7 @@
 
 pub mod doctor;
 pub mod events;
+mod feedback;
 pub mod interaction;
 pub mod memory_worker;
 pub mod updater;
@@ -30,6 +31,7 @@ use meapet_config::{
 };
 use meapet_conversation::{
     build_output_protocol_prompt, GenerationGuard, MeaPetOutputStreamParser, PresentationAction,
+    StreamParseEvent,
     PresentationInput, TurnPresentation, TurnToken,
 };
 use meapet_direct::{
@@ -147,6 +149,7 @@ pub struct AppRuntime {
     onebot_poller_cancel: Mutex<Option<CancellationToken>>,
     active_onebot_turn_id: Mutex<Option<String>>,
     interaction_engine: PetInteractionEngine,
+    feedback_lock: tokio::sync::Mutex<()>,
     voice_session: Mutex<Option<LiveVoiceSession>>,
     voice_state: Mutex<String>,
     ptt_hotkey: Mutex<Option<GlobalPushToTalk>>,
@@ -272,6 +275,7 @@ impl AppRuntime {
             onebot_poller_cancel: Mutex::new(None),
             active_onebot_turn_id: Mutex::new(None),
             interaction_engine: PetInteractionEngine::new(),
+            feedback_lock: tokio::sync::Mutex::new(()),
             voice_session: Mutex::new(None),
             voice_state: Mutex::new("idle".to_string()),
             ptt_hotkey: Mutex::new(None),
@@ -1099,7 +1103,7 @@ impl AppRuntime {
                 let rt_weak = Arc::downgrade(self);
                 let handle = tokio::runtime::Handle::current();
                 match LiveKwsListener::start(
-                    &cfg.voice_input,
+                    &voice_with_bundled_models(&cfg),
                     sherpa_lib.as_deref(),
                     Some(self.echo_gate.clone()),
                     move |ev| {
@@ -1205,24 +1209,74 @@ impl AppRuntime {
     /// Executes a Phase 3A body-zone pet interaction (`upper` / `lower_left` / `lower_right`).
     pub fn trigger_pet_interaction(self: &Arc<Self>, zone_str: &str) -> Option<InteractionOutcome> {
         let cfg = self.config_snapshot();
+        let (outcome, _) = self.reserve_interaction(zone_str, &cfg)?;
+        self.present_interaction(&cfg, &outcome);
+        Some(outcome)
+    }
+
+    /// Resolve optional online sources off the window thread. A newer click or chat wins.
+    pub fn schedule_pet_interaction(self: &Arc<Self>, zone: &str, handle: &tokio::runtime::Handle) {
+        let cfg = self.config_snapshot();
+        let Some((mut outcome, stamp)) = self.reserve_interaction(zone, &cfg) else { return };
+        let draw = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos() as u64;
+        use std::hash::{BuildHasher, RandomState};
+        let Some(source) = feedback::pick(&cfg.click_feedback, RandomState::new().hash_one(draw)) else {
+            self.present_interaction(&cfg, &outcome);
+            return;
+        };
+        let rt = Arc::clone(self);
+        handle.spawn(async move {
+            let Ok(_guard) = rt.feedback_lock.try_lock() else {
+                rt.present_interaction(&cfg, &outcome);
+                return;
+            };
+            if let Some(text) = feedback::fetch(&cfg, source, outcome.zone.dir_name()).await {
+                outcome.display_text = text;
+                outcome.mood = "neutral".into();
+                outcome.wav_bytes = None;
+                outcome.bubble_duration_ms = cfg.bubble_duration_ms.interaction.max(3500);
+                let router = rt.tts.read().unwrap_or_else(|e|e.into_inner()).clone();
+                if router.is_enabled() && rt.audio.lock().unwrap_or_else(|e|e.into_inner()).is_some() {
+                    let segment = ReplySegment::new(&outcome.display_text, &outcome.display_text, "zh-CN", "neutral", "", 0);
+                    if let Ok(Some(audio)) = router.synthesize_segment(&segment).await {
+                        outcome.bubble_duration_ms = meapet_audio::bubble_duration_ms(audio.duration_ms, outcome.bubble_duration_ms);
+                        outcome.wav_bytes = Some(audio.wav_bytes);
+                    }
+                }
+            }
+            else {
+                eprintln!("[click-feedback] {source} unavailable, using preset");
+            }
+            if *rt.last_interaction_at.lock().unwrap_or_else(|e|e.into_inner()) == stamp &&
+                rt.config_snapshot().click_feedback == cfg.click_feedback {
+                rt.present_interaction(&cfg, &outcome);
+            }
+        });
+    }
+
+    fn reserve_interaction(&self, zone_str: &str, cfg: &ConfigV2) -> Option<(InteractionOutcome, Instant)> {
         let base_dir = self
             .config_path
             .as_deref()
             .and_then(Path::parent)
-            .filter(|p| !p.as_os_str().is_empty());
+            .map(|p| if p.as_os_str().is_empty() { Path::new(".") } else { p });
         let zone = BodyZone::parse(zone_str);
-        let outcome = self.interaction_engine.trigger(
+        let mut outcome = self.interaction_engine.trigger(
             zone,
             &cfg.click_feedback,
             base_dir,
             cfg.bubble_duration_ms.interaction,
         )?;
-
+        interaction::attach_cache(&mut outcome, cfg, base_dir);
+        let stamp = Instant::now();
         *self
             .last_interaction_at
             .lock()
-            .unwrap_or_else(|e| e.into_inner()) = Instant::now();
+            .unwrap_or_else(|e| e.into_inner()) = stamp;
+        Some((outcome, stamp))
+    }
 
+    fn present_interaction(&self, cfg: &ConfigV2, outcome: &InteractionOutcome) {
         let has_audio = if let Some(ref wav) = outcome.wav_bytes {
             let player = self
                 .audio
@@ -1282,7 +1336,6 @@ impl AppRuntime {
             }
         }
 
-        Some(outcome)
     }
 
     /// Processes a recognized voice transcript (used by live `cpal` pipeline and E2E tests).
@@ -1367,12 +1420,12 @@ impl AppRuntime {
         }
         let sherpa_lib = non_empty_path(&cfg.voice_input.sherpa_library_path)
             .or_else(|| non_empty_path(&cfg.tts.sherpa_library_path));
+        let mut effective_voice_cfg = voice_with_bundled_models(&cfg);
         let asr = Arc::from(build_asr_backend(
             sherpa_lib.as_deref(),
-            &cfg.voice_input.asr,
-            &cfg.voice_input.language,
+            &effective_voice_cfg.asr,
+            &effective_voice_cfg.language,
         )?);
-        let mut effective_voice_cfg = cfg.voice_input.clone();
         if effective_voice_cfg.sherpa_library_path.trim().is_empty() {
             if let Some(ref lib_p) = sherpa_lib {
                 effective_voice_cfg.sherpa_library_path = lib_p.to_string_lossy().into_owned();
@@ -1612,9 +1665,14 @@ impl AppRuntime {
                         "message": "TTS 当前未启用。"
                     });
                 }
+                let line = match meapet_protocol::canonical_tts_language(&cfg.tts.voice_lang).as_str() {
+                    "ja" | "jp" => "こんにちは、今日もお疲れさま。",
+                    "en" => "Welcome back. How was your day?",
+                    _ => "你好呀，这是语音试听测试。",
+                };
                 let sample = ReplySegment::new(
-                    "你好呀，这是 MeaPet 语音试听测试。",
-                    "你好呀，这是 MeaPet 语音试听测试。",
+                    line,
+                    line,
                     &cfg.tts.voice_lang,
                     "happy",
                     "",
@@ -1694,6 +1752,12 @@ impl AppRuntime {
         let cfg = self.config_snapshot();
         let mut roots = Vec::new();
         if let Some(p) = non_empty_path(&cfg.tts.onnx_model_dir) {
+            roots.push(p);
+        }
+        if let Some(dir) = bundled_model("") {
+            roots.push(dir);
+        }
+        if let Some(p) = non_empty_path(&cfg.tts.vits_model_dir) {
             roots.push(p);
         }
         if let Some(p) = non_empty_path(&cfg.tts.vits_model) {
@@ -2030,7 +2094,12 @@ impl AppRuntime {
                         if token.is_cancelled() {
                             break;
                         }
-                        self.present_single_segment(&turn_id, seg.clone(), min_bubble_ms, &tts_router, &token)
+                        let spoken = if tts_enabled {
+                            local_plain_reply(seg, tts_router.active_engine(), &cfg.tts.voice_lang)
+                        } else {
+                            seg.clone()
+                        };
+                        self.present_single_segment(&turn_id, spoken, min_bubble_ms, &tts_router, &token)
                             .await;
                     }
                 } else {
@@ -2312,7 +2381,7 @@ impl AppRuntime {
                 Ok(DirectStreamEvent::TextDelta(delta)) => {
                     if let Ok(parse_events) = parser.feed(&delta) {
                         for pev in parse_events {
-                            let acts = presentation.consume(PresentationInput::Stream(pev));
+                            let acts = presentation.consume(stream_input(pev, cfg, tts_router));
                             self.dispatch_presentation_actions(
                                 turn_id,
                                 acts,
@@ -2456,7 +2525,7 @@ impl AppRuntime {
                     if !chunk.is_empty() {
                         if let Ok(parse_events) = parser.feed(chunk) {
                             for pev in parse_events {
-                                let acts = presentation.consume(PresentationInput::Stream(pev));
+                                let acts = presentation.consume(stream_input(pev, cfg, tts_router));
                                 self.dispatch_presentation_actions(
                                     turn_id,
                                     acts,
@@ -2488,7 +2557,7 @@ impl AppRuntime {
                             if let Ok(parse_events) = parser.feed(tail) {
                                 for pev in parse_events {
                                     let acts =
-                                        presentation.consume(PresentationInput::Stream(pev));
+                                        presentation.consume(stream_input(pev, cfg, tts_router));
                                     self.dispatch_presentation_actions(
                                         turn_id,
                                         acts,
@@ -2785,7 +2854,7 @@ impl AppRuntime {
         let vision_diag = self.vision.diagnostics(&cfg.vision, &cfg.llm);
         let sherpa_fallback = non_empty_path(&cfg.tts.sherpa_library_path);
         let voice_diag = probe_voice_doctor(
-            &cfg.voice_input,
+            &voice_with_bundled_models(&cfg),
             sherpa_fallback.as_deref(),
             Some(&self.echo_gate),
         );
@@ -3042,6 +3111,30 @@ impl AppRuntime {
                         "paid_channel_notice": PAID_CHANNEL_NOTICE,
                         "acquisition_channels": channels,
                     }),
+                }
+            }
+            PanelCommand::ManagePlugin { action, plugin_id, package } => {
+                let result = (|| -> meapet_addons::Result<_> {
+                    let dir = self.config_path.as_deref().and_then(Path::parent)
+                        .ok_or("missing config directory")?;
+                    let mut registry = meapet_addons::Registry::open(dir)?;
+                    match action.as_str() {
+                        "list" => (),
+                        "install" => registry.apply(package.as_bytes(), None, None)?,
+                        "update" => registry.apply(package.as_bytes(), Some(&plugin_id), None)?,
+                        "enable" | "disable" => registry.set_enabled(&plugin_id, action == "enable")?,
+                        "rollback" => registry.rollback(&plugin_id)?,
+                        _ => return Err("unknown plugin action".into()),
+                    }
+                    registry.list()
+                })();
+                match result {
+                    Ok(plugins) => PetToPanel::JsonResponse {
+                        id, ok: true, detail: "ok".into(), payload: json!({ "plugins": plugins }),
+                    },
+                    Err(err) => PetToPanel::JsonResponse {
+                        id, ok: false, detail: err.to_string(), payload: json!({}),
+                    },
                 }
             }
             PanelCommand::ListVoicePacks => {
@@ -3865,6 +3958,62 @@ impl AppRuntime {
     }
 }
 
+// Some local models answer in plain text, without the requested voice metadata.
+fn stream_input(
+    mut event: StreamParseEvent,
+    cfg: &ConfigV2,
+    router: &TtsRouter,
+) -> PresentationInput {
+    if cfg.tts.sync_with_audio && router.is_enabled() {
+        if let StreamParseEvent::SegmentCompleted { segment } = &mut event {
+            *segment = local_plain_reply(segment, router.active_engine(), &cfg.tts.voice_lang);
+        }
+    }
+    PresentationInput::Stream(event)
+}
+
+// Only read clean, short replies in the native voice's language. Never infer consent
+// to send plain text to a translator or a cloud synthesis service.
+fn local_plain_reply(seg: &ReplySegment, engine: TtsEngineKind, language: &str) -> ReplySegment {
+    let text = seg.display_text.trim();
+    let lang = meapet_protocol::canonical_tts_language(language);
+    if !seg.voice_text.is_empty()
+        || !matches!((engine, lang.as_str()),
+            (TtsEngineKind::VitsOnnx, "zh") | (TtsEngineKind::GptSovits, "jp" | "zh"))
+        || text.contains(['<', '>', '{', '}', '`'])
+        || text.chars().count() > 180
+        || meapet_tts::voice_text_language_relation(text, &lang) != meapet_tts::LanguageRelation::Match
+    {
+        return seg.clone();
+    }
+    ReplySegment::new(text, text, language, &seg.mood, &seg.tts_style, seg.index)
+}
+
+fn voice_with_bundled_models(cfg: &ConfigV2) -> meapet_config::VoiceInputConfig {
+    let mut voice = cfg.voice_input.clone();
+    for (path, dir) in [
+        (&mut voice.asr.model_dir, "voice_asr"),
+        (&mut voice.wake_word.model_dir, "voice_kws"),
+    ] {
+        if path.trim().is_empty() {
+            if let Some(found) = bundled_model(dir) {
+                *path = found.display().to_string();
+            }
+        }
+    }
+    if voice.vad.model_path.trim().is_empty() {
+        if let Some(found) = bundled_model("voice_vad") {
+            voice.vad.model_path = found.join("silero_vad.onnx").display().to_string();
+        }
+    }
+    voice
+}
+
+fn bundled_model(name: &str) -> Option<PathBuf> {
+    let dir = std::env::current_exe().ok()?.parent()?.join("models").join(name);
+    dir.is_dir().then_some(dir)
+}
+
 fn build_tts_router(cfg: &ConfigV2) -> TtsRouter {
     let mut ref_audios = BTreeMap::new();
     let mut gsv_refs = BTreeMap::new();
@@ -3891,18 +4040,30 @@ fn build_tts_router(cfg: &ConfigV2) -> TtsRouter {
         reference_audios: ref_audios,
         timeout_seconds: 60,
     };
+    // These reference clips are for local inference only. Never add them to MiMo requests.
+    let bundled_reference_dir = if gsv_refs.is_empty() {
+        bundled_model("references")
+    } else {
+        None
+    };
+    if let Some(dir) = bundled_reference_dir.as_ref() {
+        for lang in ["zh", "jp"] {
+            let wav = dir.join(format!("{lang}_normal.wav"));
+            if wav.is_file() && wav.with_extension("txt").is_file() {
+                gsv_refs.insert(lang.to_string(), GsvReferenceAudio {
+                    path: wav.display().to_string(),
+                    text: String::new(),
+                });
+            }
+        }
+    }
     let gsv = GsvConfig {
-        python_exe: non_empty_path(&cfg.tts.gsv_python),
-        infer_script: non_empty_path(&cfg.tts.gsv_script),
-        gsv_root: non_empty_path(&cfg.tts.gsv_root),
-        gpt_path: non_empty_path(&cfg.tts.gsv_gpt_path),
-        sovits_path: non_empty_path(&cfg.tts.gsv_sovits_path),
+        bundled_reference_dir,
+        gsv_root: non_empty_path(&cfg.tts.gsv_root).or_else(|| bundled_model("gpt-sovits")),
         timeout_seconds: cfg.tts.gsv_timeout_seconds.clamp(10, 600),
         top_k: cfg.tts.gsv_top_k,
         top_p: cfg.tts.gsv_top_p,
         temperature: cfg.tts.gsv_temperature,
-        speed: cfg.tts.gsv_speed,
-        sample_steps: cfg.tts.gsv_sample_steps,
         reference_audios: gsv_refs,
     };
     let translation = TranslationRouterConfig {
@@ -3922,11 +4083,7 @@ fn build_tts_router(cfg: &ConfigV2) -> TtsRouter {
         sherpa_speaker_id: cfg.tts.onnx_speaker,
         sherpa_speed: cfg.tts.onnx_speed,
         sherpa_num_threads: cfg.tts.onnx_num_threads,
-        vits_python: non_empty_path(&cfg.tts.vits_python),
-        vits_script: non_empty_path(&cfg.tts.vits_script),
-        vits_model: non_empty_path(&cfg.tts.vits_model),
-        vits_config: non_empty_path(&cfg.tts.vits_config),
-        vits_speaker: cfg.tts.vits_speaker.clone(),
+        vits_model_dir: non_empty_path(&cfg.tts.vits_model_dir).or_else(|| bundled_model("mea-vits")),
         gsv,
         mimo,
         translation,
@@ -4030,6 +4187,38 @@ mod tests {
     use tokio::net::TcpListener;
 
     use super::*;
+
+    #[test]
+    fn streamed_display_without_metadata_submits_local_tts() {
+        let mut cfg = ConfigV2::default();
+        cfg.tts.enabled = true;
+        cfg.tts.engine = "vits_onnx".into();
+        cfg.tts.voice_lang = "zh-CN".into();
+        let router = build_tts_router(&cfg);
+        let mut parser = MeaPetOutputStreamParser::new();
+        let mut presentation = TurnPresentation::new(true, 8000, &[], false);
+        let mut spoken = Vec::new();
+        for chunk in ["<MEAPET_SEGMENT><DISPLAY>你好呀！", "</DISPLAY></MEAPET_SEGMENT>"] {
+            for event in parser.feed(chunk).unwrap() {
+                for action in presentation.consume(stream_input(event, &cfg, &router)) {
+                    if let PresentationAction::SubmitTts { segment } = action {
+                        spoken.push(segment.voice_text);
+                    }
+                }
+            }
+        }
+        assert_eq!(spoken, ["你好呀！"]);
+    }
+
+    #[test]
+    fn plain_replies_only_use_matching_local_speech() {
+        let plain = |text: &str| ReplySegment::new(text, "", "", "happy", "", 0);
+        let line = plain("你好呀！");
+        assert_eq!(local_plain_reply(&line, TtsEngineKind::VitsOnnx, "zh-CN").voice_text, line.display_text);
+        assert!(local_plain_reply(&line, TtsEngineKind::Mimo, "zh-CN").voice_text.is_empty());
+        assert!(local_plain_reply(&line, TtsEngineKind::GptSovits, "ja").voice_text.is_empty());
+        assert!(local_plain_reply(&plain("<META>你好"), TtsEngineKind::VitsOnnx, "zh-CN").voice_text.is_empty());
+    }
 
     #[tokio::test]
     async fn direct_llm_end_to_end_streaming_bubble_memory_affection_and_doctor() {

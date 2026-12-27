@@ -1083,3 +1083,14 @@ button:disabled {
   border: 1px solid var(--border-strong);
   background: rgba(16, 12, 24, 0.55);
 }
+.plugin-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 8px 0;
+}
+.plugin-row > span {
+  margin-right: auto;
+  overflow-wrap: anywhere;
+}

@@ -400,7 +400,7 @@
 
           <!-- Section 2: Pet Display & Live2D Viewport Tuner (Phase 3A) -->
           <fieldset class="wizard-fieldset">
-            <legend>2. 桌宠显示与 Live2D 视口实时微调（即时同步，无需重启）</legend>
+            <legend>2. 桌宠显示与 Live2D 视口</legend>
             <div class="wizard-grid">
               <div class="field-group">
                 <label for="cfg-display-size" class="field-label">桌宠窗口大小比例：<span id="cfg-display-size-val" class="mono">100%</span></label>
@@ -413,8 +413,9 @@
               </div>
 
               <div class="field-group">
+                <label class="checkbox-row"><input type="checkbox" id="cfg-live2d-enabled" />使用 Live2D（保存后切换）</label>
                 <label for="cfg-live2d-scale" class="field-label">Live2D 视口缩放：<span id="cfg-live2d-scale-val" class="mono">1.00×</span></label>
-                <input id="cfg-live2d-scale" type="range" min="30" max="250" step="5" value="100" class="range-input" />
+                <input id="cfg-live2d-scale" type="range" min="30" max="300" step="5" value="100" class="range-input" />
               </div>
 
               <div class="field-group">
@@ -578,8 +579,8 @@
                 <select id="cfg-tts-engine" class="select-input">
                   <option value="disabled">关闭语音（仅文字气泡）</option>
                   <option value="sherpa_onnx">sherpa-onnx 离线 ONNX</option>
-                  <option value="vits_subprocess">外置 VITS 子进程 (vits_infer.py --serve)</option>
-                  <option value="gpt_sovits">外置 GPT-SoVITS 子进程 (gsv_infer.py · 串行固定种子)</option>
+                  <option value="vits_onnx">Mea VITS · 本地 ONNX 中文</option>
+                  <option value="gpt_sovits">GPT-SoVITS · 本地 Rust 推理</option>
                   <option value="mimo">MiMo 云端 TTS</option>
                 </select>
               </div>
@@ -604,13 +605,35 @@
               </div>
 
               <div class="field-group">
-                <label for="cfg-tts-gsv-python" class="field-label">GPT-SoVITS 外部 Python 路径</label>
-                <input id="cfg-tts-gsv-python" type="text" class="text-input mono" placeholder="C:\path\to\python.exe" />
+                <label for="cfg-tts-vits-dir" class="field-label">Mea VITS 模型目录</label>
+                <input id="cfg-tts-vits-dir" type="text" class="text-input mono" placeholder="留空使用内置 models/mea-vits" />
               </div>
 
               <div class="field-group">
-                <label for="cfg-tts-gsv-script" class="field-label">gsv_infer.py 脚本路径</label>
-                <input id="cfg-tts-gsv-script" type="text" class="text-input mono" placeholder="./scripts/gsv_infer.py" />
+                <label for="cfg-tts-gsv-dir" class="field-label">GPT-SoVITS ONNX 模型目录</label>
+                <input id="cfg-tts-gsv-dir" type="text" class="text-input mono" placeholder="留空使用 Mea 微调的 v2Pro" />
+              </div>
+              <div class="field-group">
+                <label for="cfg-gsv-timeout" class="field-label">GPT-SoVITS 超时（秒，含排队）</label>
+                <input id="cfg-gsv-timeout" class="text-input" type="number" min="10" max="600" step="1" />
+              </div>
+              <div class="field-group">
+                <label for="cfg-gsv-k" class="field-label">候选数 Top K</label>
+                <input id="cfg-gsv-k" class="text-input" type="number" min="1" max="1024" step="1" />
+              </div>
+              <div class="field-group">
+                <label for="cfg-gsv-p" class="field-label">累计概率 Top P</label>
+                <input id="cfg-gsv-p" class="text-input" type="number" min="0.01" max="1" step="any" />
+              </div>
+              <div class="field-group">
+                <label for="cfg-gsv-temp" class="field-label">采样温度</label>
+                <input id="cfg-gsv-temp" class="text-input" type="number" min="0" step="any" />
+              </div>
+              <div class="field-group field-group--wide">
+                <label for="cfg-tts-ref-zh" class="field-label">GPT-SoVITS 参考录音（WAV，配同名 TXT 原文）</label>
+                <input id="cfg-tts-ref-zh" type="text" class="text-input mono" placeholder="中文参考录音路径" />
+                <input id="cfg-tts-ref-jp" aria-label="日语参考录音路径" type="text" class="text-input mono" placeholder="日语参考录音路径" />
+                <input id="cfg-tts-ref-en" aria-label="英语参考录音路径" type="text" class="text-input mono" placeholder="英语参考录音路径" />
               </div>
 
               <div class="field-group field-group--wide">
@@ -631,6 +654,39 @@
               <div class="field-group field-group--wide">
                 <div id="voice-packs-list" class="helper-text mono"></div>
               </div>
+            </div>
+          </fieldset>
+
+          <fieldset class="wizard-fieldset">
+            <legend>点击反馈</legend>
+            <div class="wizard-grid">
+              <div class="field-group field-group--wide">
+                <label class="checkbox-row"><input type="checkbox" id="click-enabled" />启用桌宠点击互动</label>
+                <label for="click-preset" class="field-label">预制语音权重</label>
+                <input type="number" min="0" max="10000" id="click-preset" class="text-input" />
+                <p class="helper-text">权重越大，触发概率越高。填 0 可排除该来源。联网失败时使用本地反馈。</p>
+              </div>
+              <div class="field-group">
+                <label class="checkbox-row"><input type="checkbox" id="click-poetry" />启用古诗词</label>
+                <label class="checkbox-row"><input type="checkbox" id="click-hitokoto" />一言随机诗词</label>
+                <label class="checkbox-row"><input type="checkbox" id="click-wikisource" />维基文库检索</label>
+                <label for="click-poetry-words" class="field-label">诗词关键词，用逗号分隔</label>
+                <input id="click-poetry-words" class="text-input" />
+                <label for="click-poetry-weight" class="field-label">古诗词权重</label>
+                <input type="number" min="0" max="10000" id="click-poetry-weight" class="text-input" />
+                <label class="checkbox-row"><input type="checkbox" id="click-poetry-agree" />同意向一言请求随机诗句，向维基文库发送检索词，按勾选的来源联网。</label>
+              </div>
+              <div class="field-group">
+                <label class="checkbox-row"><input type="checkbox" id="click-crawler" />启用检索改写（直连模式）</label>
+                <label for="click-crawler-words" class="field-label">检索关键词，用逗号分隔</label>
+                <input id="click-crawler-words" class="text-input" />
+                <label for="click-key" class="field-label">Tavily 密钥（可选）</label>
+                <input type="password" autocomplete="off" id="click-key" class="text-input" />
+                <label for="click-crawler-weight" class="field-label">检索改写权重</label>
+                <input type="number" min="0" max="10000" id="click-crawler-weight" class="text-input" />
+                <label class="checkbox-row"><input type="checkbox" id="click-crawler-agree" />同意向 Tavily 发送关键词，并将检索摘要、角色名和点击部位发给当前直连模型。</label>
+              </div>
+              <p class="helper-text field-group--wide">联网来源需要同时勾选启用和同意。如果开启云端语音或翻译，反馈文本还会发送给对应服务。</p>
             </div>
           </fieldset>
 
@@ -861,6 +917,17 @@
 
       <!-- TAB 4: Honest Diagnostics (--doctor) & Native Pet Controls -->
       <section class="tab-pane" id="tab-doctor" role="tabpanel" hidden>
+        <div class="surface-card">
+          <div class="section-head">
+            <div>
+              <h2 class="section-title">互动插件</h2>
+              <p class="helper-text">导入 JSON 互动规则，下一次点击生效。有录音的部位优先使用原声。</p>
+            </div>
+            <button id="install-plugin" type="button" class="btn-secondary btn-compact">安装插件</button>
+          </div>
+          <div id="plugin-list"></div>
+          <p id="plugin-status" class="helper-text" role="status"></p>
+        </div>
         <div class="surface-card">
           <div class="section-head">
             <div>

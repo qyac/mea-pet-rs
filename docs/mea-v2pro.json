@@ -1,0 +1,21 @@
+{
+  "version": "v2Pro",
+  "sources": {
+    "mea_pro_e24_s13704.pth": {
+      "sha256": "a9fd284d86f2c3466d3328471e96d1a7edd62541743d1fa2e2ca60a8ece15687",
+      "tensors": 678,
+      "training": "24epoch_13704iteration"
+    },
+    "mea_pro-e50.ckpt": {
+      "sha256": "f5089c4e33a6e877d3bc453096f0971f49044ceed007cff6d0cf53b5d221c7c7",
+      "tensors": 295,
+      "training": "GPT-e50"
+    }
+  },
+  "graphs": {
+    "t2s_encoder.onnx": "3ed77fcbd8020b0b4e56669bf3fba45dee0450542f0b671d70611a24c4384d8e",
+    "t2s_fs_decoder.onnx": "070d95dd82314d8289841a5df7c0cc200c77e9038981cd8384268a71bff725c6",
+    "t2s_s_decoder.onnx": "ae228b603e626e0aa548f950c2fe50b9003437bd5ab20d369ea6853efeab0a02",
+    "vits.onnx": "c988604b4765cceac6c31d53b8a99acaf9243b0358df74d0b5d7f2d7544c6d0a"
+  }
+}

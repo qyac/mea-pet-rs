@@ -12,7 +12,6 @@ live2d = ["dep:meapet-live2d-sys"]
 
 [dependencies]
 image = { version = "0.25", default-features = false, features = ["png", "webp"] }
-meapet-layer-shell = { path = "../meapet-layer-shell" }
 meapet-live2d-sys = { path = "../meapet-live2d-sys", features = ["cubism"], optional = true }
 meapet-protocol = { path = "../meapet-protocol" }
 raw-window-handle = "0.6"
@@ -34,4 +33,5 @@ windows-sys = { version = "0.59", features = [
 ] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
+meapet-layer-shell = { path = "../meapet-layer-shell" }
 libc = "0.2"

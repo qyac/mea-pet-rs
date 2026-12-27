@@ -122,6 +122,17 @@ pub fn find_kws_model_files(model_dir: &Path) -> Option<KwsModelFiles> {
         }
     }
 
+    // The upstream WenetSpeech mobile pack quantizes the encoder and joiner
+    // but ships only an FP32 decoder. Match the exact epoch/chunk variant.
+    let shared_decoders: BTreeMap<_,_> = groups.iter()
+        .filter(|((_, int8), _)| !int8)
+        .filter_map(|((variant, _), slot)| Some((variant.clone(), slot.decoder.clone()?)))
+        .collect();
+    for ((variant, int8), slot) in &mut groups {
+        if *int8 && slot.decoder.is_none() {
+            slot.decoder = shared_decoders.get(variant).cloned();
+        }
+    }
     let mut complete: Vec<KwsModelFiles> = groups
         .into_iter()
         .filter_map(|((variant, is_int8), slot)| {
@@ -664,6 +675,21 @@ mod tests {
         assert_eq!(filter.dropped_frames(), 512);
         gate.stop_immediately();
         assert_eq!(filter.filter(&samples).map(<[f32]>::len), Some(512));
+    }
+
+    #[test]
+    fn mobile_pack_accepts_only_a_matching_fp32_decoder() {
+        let dir = std::env::temp_dir().join(format!("mea-mobile-kws-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        for name in ["tokens.txt","encoder-epoch-12.int8.onnx","joiner-epoch-12.int8.onnx","decoder-epoch-11.onnx"] {
+            std::fs::write(dir.join(name), []).unwrap();
+        }
+        assert!(find_kws_model_files(&dir).is_none());
+        std::fs::write(dir.join("decoder-epoch-12.onnx"), []).unwrap();
+        let files = find_kws_model_files(&dir).unwrap();
+        assert!(files.is_int8);
+        assert_eq!(files.decoder, dir.join("decoder-epoch-12.onnx"));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

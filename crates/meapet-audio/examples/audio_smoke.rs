@@ -9,6 +9,9 @@ use meapet_audio::{
 use serde_json::json;
 
 fn main() {
+    // Exercise the actual device and playback queue without audible test tones.
+    let silent = std::env::args().any(|arg| arg == "--silent");
+    let gain = if silent { 0.0 } else { 1.0 };
     let diag = probe_audio_output();
     if !matches!(diag.status, AudioOutputStatus::Ready { .. }) {
         let out = json!({
@@ -20,7 +23,7 @@ fn main() {
     }
 
     let player = AudioPlayer::with_hangover_ms(150).expect("init AudioPlayer");
-    let wav = generate_sine_wav(440.0, 600, 24_000, 0.05);
+    let wav = generate_sine_wav(440.0, 600, 24_000, gain * 0.05);
     player.set_volume_percent(0);
     let dur_ms = player.play_wav_bytes(wav).expect("play 600ms sine wav");
 
@@ -48,7 +51,7 @@ fn main() {
     let gated_after_hangover = player.is_echo_gated();
 
     // Measure stop() interruption latency on a 1500 ms clip.
-    let long_wav = generate_sine_wav(330.0, 1500, 24_000, 0.04);
+    let long_wav = generate_sine_wav(330.0, 1500, 24_000, gain * 0.04);
     player.set_volume_percent(10);
     player.play_wav_bytes(long_wav).expect("play 1500ms clip");
     thread::sleep(Duration::from_millis(100));
@@ -57,8 +60,18 @@ fn main() {
     player.stop();
     let stop_latency_ms = stop_start.elapsed().as_secs_f64() * 1000.0;
 
+    let ok = dur_ms == 600
+        && volume_steps
+            .iter()
+            .all(|s| s["target_percent"] == s["applied_percent"])
+        && !playing_after_finish
+        && gated_during_hangover
+        && !gated_after_hangover
+        && playing_before_stop
+        && !player.is_playing();
     let report = json!({
-        "ok": true,
+        "ok": ok,
+        "silent": silent,
         "diagnostics": diag,
         "clip_duration_ms": dur_ms,
         "bubble_duration_ms": bubble_duration_ms(dur_ms, 2000),
@@ -76,4 +89,7 @@ fn main() {
         }
     });
     println!("{}", serde_json::to_string_pretty(&report).unwrap());
+    if !ok {
+        std::process::exit(1);
+    }
 }

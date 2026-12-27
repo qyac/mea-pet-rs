@@ -4,6 +4,7 @@
 //!
 //! Phase 0 Gate 1 & Gate 2 deliverable for MeaPet PC Rust rewrite.
 
+mod expressions;
 pub mod hit_mask;
 pub mod image_surface;
 pub mod interaction;
@@ -283,6 +284,7 @@ enum PetControlAction {
     SetExpression { name: String },
     ToggleStandbyClickThrough,
     SetStandbyClickThrough { enabled: bool },
+    SwitchRenderer { model: Option<PathBuf> },
     ApplyDisplayTuning {
         size_factor: Option<f32>,
         live2d_scale: Option<f32>,
@@ -339,6 +341,12 @@ impl PetControlHandle {
         ));
     }
 
+    pub fn switch_renderer(&self, model: Option<PathBuf>) {
+        let _ = self.proxy.send_event(PetUserEvent::Control(
+            PetControlAction::SwitchRenderer { model },
+        ));
+    }
+
     pub fn apply_display_tuning(
         &self,
         size_factor: Option<f32>,
@@ -386,7 +394,7 @@ pub type IpcCommandHook =
 pub type GeometryChangedHook = Arc<dyn Fn(i32, i32, u32, u32) + Send + Sync>;
 pub type PetEventHook = Arc<dyn Fn(PetEvent) + Send + Sync>;
 pub type StandbyChangedHook = Arc<dyn Fn(bool) + Send + Sync>;
-/// Notified once the initial render source is loaded:
+/// Notified when the render source is loaded:
 /// `(render_mode, used_embedded_fallback, live2d_fallback_reason)`.
 pub type RenderSourceReadyHook = Arc<dyn Fn(&str, bool, Option<&str>) + Send + Sync>;
 
@@ -405,11 +413,12 @@ pub struct PetWindowHooks {
     pub on_pet_event: Option<PetEventHook>,
     /// Notified whenever standby click-through state toggles.
     pub on_standby_changed: Option<StandbyChangedHook>,
-    /// Notified once the initial render source (Live2D, external sprite, or embedded fallback) is ready.
+    /// Notified when the render source (Live2D, external sprite, or embedded fallback) is ready.
     pub on_render_source_ready: Option<RenderSourceReadyHook>,
 }
 
 enum PetUserEvent {
+    BlinkReady(u64, Box<PremultipliedFrame>),
     #[cfg(target_os = "linux")]
     LayerPointer(meapet_layer_shell::PointerEvent),
     IpcCommand {
@@ -419,19 +428,10 @@ enum PetUserEvent {
     Control(PetControlAction),
 }
 
-/// Runs the native transparent pet window event loop until closed (`Esc`, close request, or
-/// `--exit-after-metrics`).
-pub fn run_pet_window(config: PetWindowConfig) -> Result<(), WindowError> {
-    run_pet_window_with_hooks(config, None)
-}
-
-/// Runs the native transparent pet window event loop with optional desktop host hooks.
-pub fn run_pet_window_with_hooks(
-    config: PetWindowConfig,
-    hooks: Option<PetWindowHooks>,
-) -> Result<(), WindowError> {
-    let start_time = Instant::now();
-    let initial_size_factor = config.size_factor.clamp(0.3, 3.0);
+fn load_render_source(
+    config: &PetWindowConfig,
+    initial_size_factor: f32,
+) -> Result<LoadedRenderSource, WindowError> {
     let mut fallback_reason: Option<String> = None;
 
     #[cfg(feature = "live2d")]
@@ -533,14 +533,31 @@ pub fn run_pet_window_with_hooks(
                 alpha_stats,
             }
         } else {
-            load_static_source(&config, fallback_reason, initial_size_factor)?
+            load_static_source(config, fallback_reason, initial_size_factor)?
         }
 
         #[cfg(not(feature = "live2d"))]
         {
-            load_static_source(&config, fallback_reason, initial_size_factor)?
+            load_static_source(config, fallback_reason, initial_size_factor)?
         }
     };
+    Ok(loaded)
+}
+
+/// Runs the native transparent pet window event loop until closed (`Esc`, close request, or
+/// `--exit-after-metrics`).
+pub fn run_pet_window(config: PetWindowConfig) -> Result<(), WindowError> {
+    run_pet_window_with_hooks(config, None)
+}
+
+/// Runs the native transparent pet window event loop with optional desktop host hooks.
+pub fn run_pet_window_with_hooks(
+    config: PetWindowConfig,
+    hooks: Option<PetWindowHooks>,
+) -> Result<(), WindowError> {
+    let start_time = Instant::now();
+    let initial_size_factor = config.size_factor.clamp(0.3, 3.0);
+    let loaded = load_render_source(&config, initial_size_factor)?;
     #[cfg_attr(not(feature = "live2d"), allow(unused_mut))]
     let LoadedRenderSource {
         mut source,
@@ -682,8 +699,9 @@ pub fn run_pet_window_with_hooks(
     }
 
     let mut app = PetWindowApp {
-        #[cfg(target_os = "linux")]
         proxy: event_loop.create_proxy(),
+        blink: None,
+        sprite_generation: 0,
         config,
         source,
         unscaled_base_width,
@@ -699,6 +717,7 @@ pub fn run_pet_window_with_hooks(
         window: None,
         backend: None,
         ipc_server,
+        on_render_source_ready: hooks.as_ref().and_then(|h| h.on_render_source_ready.clone()),
         on_geometry_changed,
         on_pet_event,
         on_standby_changed,
@@ -863,8 +882,9 @@ fn alpha_stats_from_4bpp(pixels: &[u8], width: u32, height: u32, threshold: u8) 
 }
 
 struct PetWindowApp {
-    #[cfg(target_os = "linux")]
     proxy: winit::event_loop::EventLoopProxy<PetUserEvent>,
+    blink: Option<expressions::Blink>,
+    sprite_generation: u64,
     config: PetWindowConfig,
     source: RenderSource,
     /// Immutable `size_factor == 1.0` logical base width so repeated resizes never accumulate drift.
@@ -881,6 +901,7 @@ struct PetWindowApp {
     window: Option<Window>,
     backend: Option<Box<dyn PetRenderer>>,
     ipc_server: Option<Arc<IpcServer>>,
+    on_render_source_ready: Option<RenderSourceReadyHook>,
     on_geometry_changed: Option<GeometryChangedHook>,
     on_pet_event: Option<PetEventHook>,
     on_standby_changed: Option<StandbyChangedHook>,
@@ -988,6 +1009,69 @@ impl PetWindowApp {
         }
     }
 
+    fn switch_renderer(&mut self, model: Option<PathBuf>) -> Result<(), WindowError> {
+        if self.config.live2d_model_path == model {
+            return Ok(());
+        }
+        let mut next = self.config.clone();
+        next.live2d_model_path = model;
+        next.fps = self.fps;
+        // Construct the new source on the window thread. Keep the previous renderer
+        // alive until the first frame and hit mask are both available.
+        let loaded = load_render_source(&next, self.size_factor)?;
+        let (w, h) = loaded.initial_size;
+        let x = self.window_origin.x + (self.window_size.0 as i32 - w as i32) / 2;
+        let y = self.window_origin.y + self.window_size.1 as i32 - h as i32;
+        let (frame, mode, embedded, fallback) = match &loaded.source {
+            RenderSource::Static { frame, sprite_source, fallback_reason } => (
+                frame,
+                if fallback_reason.is_some() { "sprite_fallback" } else { "sprite" },
+                matches!(sprite_source, StaticSpriteSource::Embedded { .. }),
+                fallback_reason.as_deref(),
+            ),
+            #[cfg(feature = "live2d")]
+            RenderSource::Live2d { session, .. } => (session.frame(), "live2d", false, None),
+        };
+        if let Some(backend) = self.backend.as_mut() {
+            backend.update_hit_mask(loaded.hit_mask.clone())?;
+            if let Err(err) = backend.present(frame, (x, y)) {
+                let _ = backend.update_hit_mask(self.hit_mask.clone());
+                return Err(err);
+            }
+        }
+        if let Some(win) = self.window.as_ref() {
+            let _ = win.request_inner_size(PhysicalSize::new(w, h));
+        }
+        if let Some(cb) = &self.on_render_source_ready {
+            cb(mode, embedded, fallback);
+        }
+        if fallback.is_some() {
+            next.live2d_model_path = None;
+        }
+        self.config = next;
+        self.source = loaded.source;
+        self.window_origin = ScreenPoint { x, y };
+        self.window_size = (w, h);
+        self.unscaled_base_width = loaded.unscaled_base_width;
+        self.hit_mask = loaded.hit_mask;
+        self.hit_mask_rect_count = self.hit_mask.to_rects().len();
+        self.alpha_stats = loaded.alpha_stats;
+        self.last_motion = None;
+        self.last_expression = None;
+        self.blink = None;
+        self.sprite_generation = self.sprite_generation.wrapping_add(1);
+        self.prepare_blink();
+        #[allow(irrefutable_let_patterns)]
+        if let RenderSource::Static { frame, .. } = &mut self.source {
+            frame.release_buffers();
+        }
+        if let Some(cb) = &self.on_geometry_changed {
+            cb(x, y, w, h);
+        }
+        eprintln!("[pet-window] renderer switched to {mode}");
+        Ok(())
+    }
+
     fn apply_display_tuning(
         &mut self,
         size_factor: Option<f32>,
@@ -1036,7 +1120,11 @@ impl PetWindowApp {
                         .present(&new_frame, (self.window_origin.x, self.window_origin.y))
                         .map_err(|e| e.to_string())?;
                 }
+                self.blink = None;
+                self.sprite_generation = self.sprite_generation.wrapping_add(1);
                 *frame = new_frame;
+                self.prepare_blink();
+                let RenderSource::Static { frame, .. } = &mut self.source else { unreachable!() };
                 frame.release_buffers();
                 if let Some(ref cb) = self.on_geometry_changed {
                     cb(
@@ -1102,6 +1190,25 @@ impl PetWindowApp {
         }
     }
 
+    fn prepare_blink(&mut self) {
+        #[allow(irrefutable_let_patterns)]
+        let RenderSource::Static { sprite_source: StaticSpriteSource::Path(path), frame, .. } = &self.source else { return };
+        let Some(closed) = expressions::expression_path(path, "blink") else { return };
+        if path == &closed || path.file_stem().and_then(|s| s.to_str()).is_some_and(|s| s.ends_with("_012")) {
+            return;
+        }
+        let size = self.window_size;
+        if u64::from(size.0) * u64::from(size.1) > 2_000_000 { return }
+        let proxy = self.proxy.clone();
+        let generation = self.sprite_generation;
+        self.blink = Some(expressions::Blink::new(frame));
+        let _ = std::thread::Builder::new().name("mea-blink".into()).spawn(move || {
+            if let Ok(image) = PremultipliedFrame::load_from_path(&closed, 1.0, Some(size)) {
+                let _ = proxy.send_event(PetUserEvent::BlinkReady(generation, Box::new(image)));
+            }
+        });
+    }
+
     fn apply_expression(&mut self, name: &str) -> Result<String, String> {
         match &mut self.source {
             #[cfg(feature = "live2d")]
@@ -1112,7 +1219,34 @@ impl PetWindowApp {
                 }
                 Err(err) => Err(err.to_string()),
             },
-            RenderSource::Static { .. } => {
+            RenderSource::Static { sprite_source, .. } => {
+                if let StaticSpriteSource::Path(current) = sprite_source {
+                    if let Some(next) = expressions::expression_path(current, name) {
+                        if *current != next {
+                            let image = PremultipliedFrame::load_from_path(&next, 1.0, Some(self.window_size))
+                                .map_err(|e| e.to_string())?;
+                            let mask = AlphaHitMask::from_rgba(&image.straight_rgba, image.width,
+                                image.height, self.config.alpha_threshold);
+                            if let Some(backend) = self.backend.as_mut() {
+                                backend.present(&image, (self.window_origin.x, self.window_origin.y))
+                                    .map_err(|e|e.to_string())?;
+                                backend.update_hit_mask(mask.clone()).map_err(|e|e.to_string())?;
+                            }
+                            self.hit_mask_rect_count = mask.to_rects().len();
+                            self.hit_mask = mask;
+                            *current = next;
+                            self.sprite_generation = self.sprite_generation.wrapping_add(1);
+                            self.blink = None;
+                            #[allow(irrefutable_let_patterns)]
+                            if let RenderSource::Static { frame, .. } = &mut self.source { *frame = image; }
+                            self.prepare_blink();
+                            #[allow(irrefutable_let_patterns)]
+                            if let RenderSource::Static { frame, .. } = &mut self.source { frame.release_buffers(); }
+                        }
+                        self.last_expression = Some(name.to_string());
+                        return Ok(format!("sprite expression applied: {name}"));
+                    }
+                }
                 self.last_expression = Some(name.to_string());
                 Ok(format!("recorded expression '{name}' (static sprite mode)"))
             }
@@ -1617,6 +1751,15 @@ impl PetWindowApp {
         let now = Instant::now();
         let mut earliest_deadline: Option<Instant> = None;
 
+        if let Some(blink) = self.blink.as_mut().filter(|b| b.closed.is_some()) {
+            if let Some(frame) = blink.tick(now) {
+                if let Some(backend) = self.backend.as_mut() {
+                    let _ = backend.present(frame, (self.window_origin.x, self.window_origin.y));
+                }
+            }
+            earliest_deadline = Some(blink.deadline);
+        }
+
         #[cfg(feature = "live2d")]
         if let Some(next_frame) = self.tick_live2d_if_due(now) {
             earliest_deadline = Some(next_frame);
@@ -1744,6 +1887,11 @@ impl PetWindowApp {
 impl ApplicationHandler<PetUserEvent> for PetWindowApp {
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: PetUserEvent) {
         match event {
+            PetUserEvent::BlinkReady(generation, frame) => {
+                if generation == self.sprite_generation {
+                    if let Some(blink) = self.blink.as_mut() { blink.closed = Some(*frame); }
+                }
+            }
             #[cfg(target_os = "linux")]
             PetUserEvent::LayerPointer(event) => self.layer_pointer(event, event_loop),
             PetUserEvent::IpcCommand { request, reply_tx } => {
@@ -1776,6 +1924,11 @@ impl ApplicationHandler<PetUserEvent> for PetWindowApp {
                     }
                     if let Some(ref cb) = self.on_standby_changed {
                         cb(enabled);
+                    }
+                }
+                PetControlAction::SwitchRenderer { model } => {
+                    if let Err(err) = self.switch_renderer(model) {
+                        eprintln!("[pet-window] renderer switch failed: {err}");
                     }
                 }
                 PetControlAction::ApplyDisplayTuning {
@@ -1909,6 +2062,7 @@ impl ApplicationHandler<PetUserEvent> for PetWindowApp {
             window.set_visible(true);
         }
 
+        self.prepare_blink();
         // Release temporary uncompressed pixel buffers once presented for static sprites,
         // keeping resident memory footprint minimal while idle.
         match &mut self.source {

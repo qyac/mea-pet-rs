@@ -1516,5 +1516,20 @@ mod tests {
             .transcribe(&silence, 16_000)
             .expect("real sherpa-onnx ASR transcribe should succeed");
         assert!(text.len() < 256);
+        if let Ok(wav) = std::env::var("MEAPET_TEST_ASR_WAV") {
+            let mut reader = hound::WavReader::open(wav).unwrap();
+            let spec = reader.spec();
+            assert_eq!(spec.channels, 1);
+            let samples: Vec<_> = match spec.sample_format {
+                hound::SampleFormat::Float => reader.samples::<f32>().map(Result::unwrap).collect(),
+                hound::SampleFormat::Int => reader.samples::<i16>().map(|v| v.unwrap() as f32 / 32768.0).collect(),
+            };
+            let text = backend.transcribe(&samples, spec.sample_rate).unwrap();
+            eprintln!("Local ASR round trip: {text}");
+            assert!(!text.trim().is_empty());
+            if let Ok(expected) = std::env::var("MEAPET_TEST_ASR_EXPECT") {
+                assert!(text.contains(&expected));
+            }
+        }
     }
 }
