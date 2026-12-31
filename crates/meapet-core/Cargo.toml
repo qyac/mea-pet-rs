@@ -7,6 +7,7 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+meapet-addons = { path = "../meapet-addons" }
 base64 = "0.22"
 meapet-agent = { path = "../meapet-agent" }
 meapet-audio = { path = "../meapet-audio" }

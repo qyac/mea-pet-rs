@@ -101,6 +101,7 @@ const elCfgDisplaySize = document.getElementById("cfg-display-size");
 const elCfgDisplaySizeVal = document.getElementById("cfg-display-size-val");
 const elCfgDisplayFps = document.getElementById("cfg-display-fps");
 const elCfgDisplayFpsVal = document.getElementById("cfg-display-fps-val");
+const elCfgL2dEnabled = document.getElementById("cfg-live2d-enabled");
 const elCfgL2dScale = document.getElementById("cfg-live2d-scale");
 const elCfgL2dScaleVal = document.getElementById("cfg-live2d-scale-val");
 const elCfgL2dOx = document.getElementById("cfg-live2d-ox");
@@ -135,14 +136,53 @@ const elCfgWatcherMin = document.getElementById("cfg-watcher-min");
 const elCfgWatcherMax = document.getElementById("cfg-watcher-max");
 
 // TTS Advanced
+const clickField = key => document.getElementById("click-" + key);
+function loadClickFeedback(cf = {}) {
+  clickField("enabled").checked = cf.enabled !== false;
+  clickField("preset").value = cf.weights?.preset ?? 100;
+  clickField("key").value = cf.crawler?.api_key || "";
+  for (const name of ["crawler", "poetry"]) {
+    const entry = cf[name] || {};
+    clickField(name).checked = entry.enabled === true;
+    clickField(name + "-agree").checked = entry.privacy_acknowledged === true;
+    clickField(name + "-words").value = Array.isArray(entry.keywords) ? entry.keywords.join("，") : "";
+    clickField(name + "-weight").value = cf.weights?.[name] ?? 50;
+  }
+  for (const id of ["hitokoto", "wikisource"]) {
+    clickField(id).checked = cf.poetry?.sources?.includes(id) ?? true;
+  }
+}
+function saveClickFeedback(cf) {
+  const weight = id => Math.max(0, Math.min(10000, Math.floor(Number(clickField(id).value) || 0)));
+  cf.enabled = clickField("enabled").checked;
+  cf.weights = { ...cf.weights, preset: weight("preset") };
+  for (const name of ["crawler", "poetry"]) {
+    const entry = cf[name] ||= {};
+    entry.enabled = clickField(name).checked;
+    entry.privacy_acknowledged = clickField(name + "-agree").checked;
+    entry.keywords = clickField(name + "-words").value.split(/[,，]/).map(s => s.trim()).filter(Boolean);
+    cf.weights[name] = weight(name + "-weight");
+  }
+  cf.crawler.api_key = clickField("key").value.trim();
+  const order = Array.isArray(cf.poetry.sources) ? cf.poetry.sources : [];
+  cf.poetry.sources = [...new Set([...order, "hitokoto", "wikisource"])]
+    .filter(id => ["hitokoto", "wikisource"].includes(id) && clickField(id).checked);
+}
 const elCfgTtsEngine = document.getElementById("cfg-tts-engine");
 const elCfgTtsLang = document.getElementById("cfg-tts-lang");
 const elCfgTtsEnabled = document.getElementById("cfg-tts-enabled");
 const elCfgTtsVol = document.getElementById("cfg-tts-volume");
 const elCfgTtsVolVal = document.getElementById("cfg-tts-volume-val");
 const elCfgTtsOnnxDir = document.getElementById("cfg-tts-onnx-dir");
-const elCfgTtsGsvPython = document.getElementById("cfg-tts-gsv-python");
-const elCfgTtsGsvScript = document.getElementById("cfg-tts-gsv-script");
+const elCfgTtsVitsDir = document.getElementById("cfg-tts-vits-dir");
+const elCfgTtsGsvDir = document.getElementById("cfg-tts-gsv-dir");
+const gsvFields = [
+  ["gsv_timeout_seconds", document.getElementById("cfg-gsv-timeout"), 120],
+  ["gsv_top_k", document.getElementById("cfg-gsv-k"), 5],
+  ["gsv_top_p", document.getElementById("cfg-gsv-p"), 1],
+  ["gsv_temperature", document.getElementById("cfg-gsv-temp"), 1],
+];
+const ttsRefs = ["zh", "jp", "en"].map(lang => [lang, document.getElementById("cfg-tts-ref-" + lang)]);
 const elCfgTtsTransPrefer = document.getElementById("cfg-tts-trans-prefer");
 const elCfgTtsTransUnsup = document.getElementById("cfg-tts-trans-unsup");
 const elVoicePacksList = document.getElementById("voice-packs-list");
@@ -426,7 +466,10 @@ document.querySelectorAll(".tab-btn").forEach((btn) => {
       void loadProviderPresets();
       void loadConfigIntoWizard();
     }
-    if (target === "doctor") void loadDoctorReport();
+    if (target === "doctor") {
+      void loadDoctorReport();
+      void managePlugin("list");
+    }
   });
 });
 
@@ -1061,8 +1104,9 @@ async function loadConfigIntoWizard() {
     const fps = Number(cfg.display?.fps ?? 30);
     elCfgDisplayFps.value = String(fps);
     elCfgDisplayFpsVal.textContent = `${fps} FPS`;
+    elCfgL2dEnabled.checked = Boolean(cfg.live2d?.enabled);
     const l2dScale = Number(cfg.live2d?.scale ?? 1.0);
-    const l2dPct = Math.round(Math.max(0.3, Math.min(2.5, l2dScale)) * 100);
+    const l2dPct = Math.round(Math.max(0.3, Math.min(3.0, l2dScale)) * 100);
     elCfgL2dScale.value = String(l2dPct);
     elCfgL2dScaleVal.textContent = `${(l2dPct / 100).toFixed(2)}×`;
     const ox = Number(cfg.live2d?.offset_x ?? 0);
@@ -1100,14 +1144,17 @@ async function loadConfigIntoWizard() {
 
     // 5. TTS
     elCfgTtsEngine.value = cfg.tts?.engine || "disabled";
-    elCfgTtsLang.value = cfg.tts?.voice_lang || "zh-CN";
+    elCfgTtsLang.value = cfg.tts?.voice_lang === "jp" ? "ja" : (cfg.tts?.voice_lang || "zh-CN");
+    loadClickFeedback(cfg.click_feedback);
     elCfgTtsEnabled.checked = Boolean(cfg.tts?.enabled);
     const vol = Number(cfg.audio?.tts_volume_percent ?? 60);
     elCfgTtsVol.value = String(vol);
     elCfgTtsVolVal.textContent = `${vol}%`;
     elCfgTtsOnnxDir.value = cfg.tts?.onnx_model_dir || "";
-    elCfgTtsGsvPython.value = cfg.tts?.gsv_python || "";
-    elCfgTtsGsvScript.value = cfg.tts?.gsv_script || "";
+    elCfgTtsVitsDir.value = cfg.tts?.vits_model_dir || "";
+    elCfgTtsGsvDir.value = cfg.tts?.gsv_root || "";
+    for (const [key, field, fallback] of gsvFields) field.value = cfg.tts?.[key] ?? fallback;
+    for (const [lang, field] of ttsRefs) field.value = cfg.tts?.reference_audios?.[lang]?.path || "";
     elCfgTtsTransPrefer.checked = Boolean(cfg.tts?.translation?.prefer_model_target_lang);
     elCfgTtsTransUnsup.checked = Boolean(cfg.tts?.translation?.translate_when_unsupported);
 
@@ -1182,6 +1229,7 @@ async function saveConfigFromWizard(event) {
   next.display.fps = Number(elCfgDisplayFps.value) || 30;
   next.display.reduced_motion = elCfgReducedMotion.checked;
   next.live2d = next.live2d || {};
+  next.live2d.enabled = elCfgL2dEnabled.checked;
   next.live2d.scale = Number(elCfgL2dScale.value) / 100.0;
   next.live2d.offset_x = Number(elCfgL2dOx.value) / 100.0;
   next.live2d.offset_y = Number(elCfgL2dOy.value) / 100.0;
@@ -1218,13 +1266,25 @@ async function saveConfigFromWizard(event) {
     (Number(elCfgWatcherMax.value) || 420) * 1000
   );
 
+  saveClickFeedback(next.click_feedback ||= {});
   next.tts = next.tts || {};
   next.tts.engine = elCfgTtsEngine.value;
   next.tts.voice_lang = elCfgTtsLang.value || "zh-CN";
   next.tts.enabled = elCfgTtsEnabled.checked;
   next.tts.onnx_model_dir = elCfgTtsOnnxDir.value.trim();
-  next.tts.gsv_python = elCfgTtsGsvPython.value.trim();
-  next.tts.gsv_script = elCfgTtsGsvScript.value.trim();
+  next.tts.vits_model_dir = elCfgTtsVitsDir.value.trim();
+  next.tts.gsv_root = elCfgTtsGsvDir.value.trim();
+  for (const [key, field, fallback] of gsvFields) {
+    if (field.value === "" && !field.validity.badInput) field.value = fallback;
+    if (!field.reportValidity()) return;
+    next.tts[key] = field.valueAsNumber;
+  }
+  next.tts.reference_audios ||= {};
+  for (const [lang, field] of ttsRefs) {
+    const path = field.value.trim();
+    const old = next.tts.reference_audios[lang];
+    if (path !== (old?.path || "")) next.tts.reference_audios[lang] = { path, text: "" };
+  }
   next.tts.translation = next.tts.translation || {};
   next.tts.translation.prefer_model_target_lang = elCfgTtsTransPrefer.checked;
   next.tts.translation.translate_when_unsupported = elCfgTtsTransUnsup.checked;
@@ -1707,6 +1767,68 @@ document.querySelectorAll("[data-test-target]").forEach((btn) => {
     }
   });
 });
+
+const pluginList = document.getElementById("plugin-list");
+const pluginStatus = document.getElementById("plugin-status");
+const installPlugin = document.getElementById("install-plugin");
+
+function choosePlugin(pluginId = "") {
+  const input = document.createElement("input");
+  input.type = "file";
+  input.accept = ".json,application/json";
+  input.addEventListener("change", async () => {
+    const file = input.files[0];
+    if (!file) return;
+    if (file.size > 65536) {
+      pluginStatus.textContent = "插件文件不能超过 64 KiB。";
+      return;
+    }
+    try {
+      await managePlugin(pluginId ? "update" : "install", pluginId, await file.text());
+    } catch (err) {
+      pluginStatus.textContent = "读取文件失败 · " + err;
+    }
+  });
+  input.click();
+}
+
+async function managePlugin(action, pluginId = "", packageText = "") {
+  if (installPlugin.disabled) return;
+  installPlugin.disabled = true;
+  pluginStatus.textContent = "正在读取插件…";
+  try {
+    const res = await callBackend("manage_plugin", { action, pluginId, package: packageText });
+    if (!res.ok) throw new Error(res.detail);
+    const plugins = res.payload.plugins;
+    pluginList.replaceChildren();
+    for (const p of plugins) {
+      const row = document.createElement("div");
+      row.className = "plugin-row";
+      const label = document.createElement("span");
+      label.textContent = p.id + " · " + p.version + (p.enabled ? " · 已启用" : " · 已停用");
+      row.append(label);
+      const button = (title, handler) => {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "btn-secondary btn-compact";
+        btn.textContent = title;
+        btn.addEventListener("click", handler);
+        row.append(btn);
+      };
+      button(p.enabled ? "停用" : "启用", () => managePlugin(p.enabled ? "disable" : "enable", p.id));
+      button("更新", () => choosePlugin(p.id));
+      if (p.previous) button("回滚到 " + p.previous, () => managePlugin("rollback", p.id));
+      pluginList.append(row);
+    }
+    pluginStatus.textContent = plugins.length ? "已安装 " + plugins.length + " 个互动插件" : "尚未安装互动插件。";
+  } catch (err) {
+    pluginStatus.textContent = "插件操作失败 · " + err;
+  } finally {
+    installPlugin.disabled = false;
+  }
+}
+
+installPlugin.addEventListener("click", () => choosePlugin());
 
 document.getElementById("btn-scan-voice-packs").addEventListener("click", async () => {
   elVoicePacksList.textContent = "正在扫描离线语音包…";

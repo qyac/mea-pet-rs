@@ -27,5 +27,6 @@ windows-sys = { version = "0.59", features = [
 libc = "0.2"
 
 [dev-dependencies]
+hound = "3.5"
 axum = "0.7"
 tokio = { version = "1", features = ["full"] }

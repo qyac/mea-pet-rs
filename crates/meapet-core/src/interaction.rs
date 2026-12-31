@@ -151,7 +151,10 @@ impl PetInteractionEngine {
 
         // Affection awards at most once every 30 seconds from pats (in addition to daily cap 15).
         let award_affection = {
-            let mut last_aff = self.last_affection.lock().unwrap_or_else(|e| e.into_inner());
+            let mut last_aff = self
+                .last_affection
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             let allow = last_aff
                 .map(|prev| now.saturating_duration_since(prev) >= Duration::from_secs(30))
                 .unwrap_or(true);
@@ -187,10 +190,16 @@ impl PetInteractionEngine {
             BodyZone::LowerRight => LOWER_RIGHT_FALLBACKS,
         };
         let (text, mood) = pool[seq % pool.len()];
+        // Keep recorded captions paired with their audio. Only replace text-only fallbacks.
+        let reaction = base_dir.and_then(|dir| meapet_addons::reaction(dir, zone.dir_name(), seq));
+        let (display_text, mood) = match reaction {
+            Some(r) => (r.text, r.mood),
+            None => (text.to_string(), mood.to_string()),
+        };
         Some(InteractionOutcome {
             zone,
-            display_text: text.to_string(),
-            mood: mood.to_string(),
+            display_text,
+            mood,
             motion_group: zone.motion_group().to_string(),
             motion_index: 0,
             wav_bytes: None,
@@ -223,13 +232,19 @@ fn pick_zone_audio_clip(
 ) -> Option<(PathBuf, String)> {
     let rel = zone.dir_name();
     let mut dirs = Vec::new();
-    if let Some(cache) = resolve_dir(&cfg.voice_cache_dir, base_dir) {
-        dirs.push(cache.join(rel));
-    }
+    dirs.push(cache_root(cfg, base_dir).join(rel));
     if let Some(voices) = resolve_dir(&cfg.interaction_voices_dir, base_dir) {
         dirs.push(voices.join(rel));
     }
 
+    if Path::new(&cfg.interaction_voices_dir) == Path::new("./interaction_voices") {
+        if let Some(exe) = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(Path::to_owned))
+        {
+            dirs.push(exe.join("interaction_voices").join(rel));
+        }
+    }
     for dir in dirs {
         if !dir.is_dir() {
             continue;
@@ -261,6 +276,112 @@ fn pick_zone_audio_clip(
     None
 }
 
+fn cache_root(cfg: &ClickFeedbackConfig, base: Option<&Path>) -> PathBuf {
+    resolve_dir(&cfg.voice_cache_dir, base)
+        .unwrap_or_else(|| base.unwrap_or(Path::new(".")).join("voice_cache"))
+}
+
+const REACTIONS: &[(&str, &str)] = &[
+    ("……别摸我头发。", "……髪を触らないで。"),
+    ("……有事吗？", "……何か用？"),
+    ("哼。", "ふん。"),
+    ("别摸了……", "もう触らないで……"),
+    ("尾巴……不许碰喵！！", "しっぽ……触るなニャ！！"),
+    ("……你想死一次吗？", "……一回死んでみる？"),
+    ("变态。", "変態。"),
+    (
+        "……尾巴是很敏感的不知道吗。",
+        "……しっぽは敏感なんだ、知らないのか。",
+    ),
+];
+
+fn cache_name(lang: &str, caption: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let key = format!("{:x}", Sha256::digest(caption.trim().as_bytes()));
+    format!("{lang}_{}.wav", &key[..24])
+}
+
+pub(super) fn attach_cache(
+    outcome: &mut InteractionOutcome,
+    cfg: &meapet_config::ConfigV2,
+    base: Option<&Path>,
+) {
+    if outcome.wav_bytes.is_some() {
+        return;
+    }
+    let root = cache_root(&cfg.click_feedback, base);
+    let lang = meapet_protocol::canonical_tts_language(&cfg.tts.voice_lang);
+    let legacy = outcome
+        .display_text
+        .replace("……", "")
+        .replace(['（', '）'], "")
+        .replace(' ', "_");
+    for prefix in [lang.as_str(), "jp"] {
+        if !matches!(prefix, "zh" | "jp" | "en") {
+            continue;
+        }
+        let mut names = vec![cache_name(prefix, &outcome.display_text)];
+        if !legacy.is_empty() && !legacy.contains(['/', '\\', ':']) {
+            names.push(format!("{prefix}_{legacy}.wav"));
+        }
+        for name in names {
+            let Ok(wav) = fs::read(root.join(name)) else {
+                continue;
+            };
+            if let Ok(ms) = parse_wav_duration_ms(&wav) {
+                outcome.bubble_duration_ms = bubble_duration_ms(ms, outcome.bubble_duration_ms);
+                outcome.wav_bytes = Some(wav);
+                return;
+            }
+        }
+    }
+}
+
+/// Pre-generate the original eight interaction prompts without network access.
+pub async fn precache(mut cfg: meapet_config::ConfigV2, base: &Path) -> Result<usize, String> {
+    use meapet_protocol::{canonical_tts_language, ReplySegment};
+    use meapet_tts::TtsEngineKind;
+    use std::io::Write;
+    cfg.tts.translation.prefer_model_target_lang = false;
+    cfg.tts.translation.translate_when_unsupported = false;
+    let router = super::build_tts_router(&cfg);
+    let lang = canonical_tts_language(&cfg.tts.voice_lang);
+    if !matches!(
+        router.active_engine(),
+        TtsEngineKind::VitsOnnx | TtsEngineKind::SherpaOnnx | TtsEngineKind::GptSovits
+    ) || !matches!(lang.as_str(), "zh" | "jp")
+        || !router.supports_language(&lang)
+    {
+        return Err("请启用支持目标语言（中文或日语）的本地 TTS 引擎".into());
+    }
+    let root = cache_root(&cfg.click_feedback, Some(base));
+    fs::create_dir_all(&root).map_err(|e| e.to_string())?;
+    let mut count = 0;
+    for &(caption, jp) in REACTIONS {
+        let path = root.join(cache_name(&lang, caption));
+        if path.exists() {
+            let bytes = fs::read(&path).map_err(|e| e.to_string())?;
+            parse_wav_duration_ms(&bytes)
+                .map_err(|_| format!("缓存损坏，保留原文件 {}", path.display()))?;
+            continue;
+        }
+        let spoken = if lang == "jp" { jp } else { caption };
+        let segment = ReplySegment::new(caption, spoken, &lang, "neutral", "", 0);
+        let audio = router
+            .synthesize_segment(&segment)
+            .await?
+            .ok_or("未生成语音")?;
+        let mut file = fs::File::create_new(&path).map_err(|e| e.to_string())?;
+        if let Err(e) = file.write_all(&audio.wav_bytes) {
+            drop(file);
+            let _ = fs::remove_file(&path);
+            return Err(e.to_string());
+        }
+        count += 1;
+    }
+    Ok(count)
+}
+
 #[cfg(test)]
 mod tests {
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -270,8 +391,42 @@ mod tests {
     #[test]
     fn extracts_caption_from_prefixed_and_bare_wav_filenames() {
         assert_eq!(extract_text_from_filename("jp_别摸了.wav"), "别摸了");
-        assert_eq!(extract_text_from_filename("zh_哼_不要碰我.WAV"), "哼_不要碰我");
+        assert_eq!(
+            extract_text_from_filename("zh_哼_不要碰我.WAV"),
+            "哼_不要碰我"
+        );
         assert_eq!(extract_text_from_filename("摸头.wav"), "摸头");
+    }
+
+    #[test]
+    fn plugin_updates_and_rollback_are_visible_without_restarting() {
+        let root = std::env::temp_dir().join(format!("mea-click-{}", std::process::id()));
+        let mut registry = meapet_addons::Registry::open(&root).unwrap();
+        let v1 = include_bytes!("../../../examples/plugins/greeting-1.json");
+        let v2 = include_bytes!("../../../examples/plugins/greeting-2.json");
+        let engine = PetInteractionEngine::new();
+        let cfg = ClickFeedbackConfig::default();
+        let start = Instant::now();
+        let click = |s| {
+            engine.trigger_at(
+                BodyZone::Upper,
+                &cfg,
+                Some(&root),
+                3000,
+                start + Duration::from_secs(s),
+            )
+        };
+        registry.apply(v1, None, None).unwrap();
+        assert_eq!(click(0).unwrap().display_text, "欢迎回来！");
+        registry.apply(v2, Some("greeting"), None).unwrap();
+        assert!(click(1).is_none());
+        assert_eq!(click(2).unwrap().display_text, "欢迎回来！今天过得怎么样？");
+        registry.rollback("greeting").unwrap();
+        assert_eq!(click(4).unwrap().display_text, "欢迎回来！");
+        registry.set_enabled("greeting", false).unwrap();
+        assert_ne!(click(6).unwrap().display_text, "欢迎回来！");
+        drop(registry);
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -295,6 +450,7 @@ mod tests {
             cooldown_ms: 1500,
             interaction_voices_dir: root.join("interaction_voices").display().to_string(),
             voice_cache_dir: root.join("voice_cache").display().to_string(),
+            ..Default::default()
         };
 
         let engine = PetInteractionEngine::new();
@@ -309,7 +465,13 @@ mod tests {
 
         // Within cooldown -> suppressed
         assert!(engine
-            .trigger_at(BodyZone::Upper, &cfg, None, 3000, t0 + Duration::from_millis(400))
+            .trigger_at(
+                BodyZone::Upper,
+                &cfg,
+                None,
+                3000,
+                t0 + Duration::from_millis(400)
+            )
             .is_none());
 
         // After cooldown -> allowed, fallback on lower_right (no files there)

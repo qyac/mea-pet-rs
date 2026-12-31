@@ -3,7 +3,7 @@
 set -euo pipefail
 pet=$(realpath "$1")
 device=$(realpath "$2")
-for bin in sway swaymsg grim python3; do command -v "$bin" >/dev/null; done
+for bin in sway swaymsg grim base64 od head tail tr; do command -v "$bin" >/dev/null; done
 unset DISPLAY WAYLAND_DISPLAY SWAYSOCK WAYLAND_SOCKET
 export XDG_RUNTIME_DIR
 XDG_RUNTIME_DIR=$(mktemp -d)
@@ -31,13 +31,15 @@ ipc=("$d"/sway-ipc.*.sock)
 export SWAYSOCK="${ipc[0]}"
 [ -S "$SWAYSOCK" ] || { cat "$d/sway.log"; exit 1; }
 touch "$d/meapet-private-test"
-python3 - "$d/test.png" <<'PY'
-import struct,sys,zlib
-def chunk(tag,b):
-    return struct.pack(">I",len(b))+tag+b+struct.pack(">I",zlib.crc32(tag+b))
-data=b"".join(b"\0"+b"".join(bytes((221,42,75,255 if 16<=x<48 and 16<=y<48 else 0)) for x in range(64)) for y in range(64))
-open(sys.argv[1],"wb").write(b"\x89PNG\r\n\x1a\n"+chunk(b"IHDR",struct.pack(">IIBBBBB",64,64,8,6,0,0,0))+chunk(b"IDAT",zlib.compress(data))+chunk(b"IEND",b""))
-PY
+# Fixed 64 x 64 transparent PNG with a 32 x 32 opaque RGB(221,42,75) square.
+base64 -d > "$d/test.png" <<'PNG'
+iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAYAAACqaXHeAAAAAXNSR0IArs4c6QAAAARnQU1BAACx
+jwv8YQUAAAAJcEhZcwAADsMAAA7DAcdvqGQAAADCSURBVHhe7c6hDcNQAMXAP09X6f4ws7T8SBTi
+kHeSuc+ZmZmZmZmZmXno+nx/b+ZPzqE6f3IO1fmTc6jOn5xDdf7kHKrzJ+dQnT85h+r8yTlU50/O
+oTp/cg7V+ZNzqM6fnEN1/uQcqvMn51CdPzmH6vzJOVTnT86hOn9yDtX5k3Oozp+cQ3X+5Byq8yfn
+UJ0/OYfq/Mk5VOdPzqE6f3IO1fmTc6jOn5xDdf7kHKrzJ+dQnT85h+r8mZmZmZmZmZm58wckF0SI
+ts8kBgAAAABJRU5ErkJggg==
+PNG
 "$pet" --sprite "$d/test.png" --x 120 --y 120 --right-click-quits --ipc-endpoint smoke >"$d/pet.log" 2>&1 &
 child=$!
 for i in {1..100}; do
@@ -45,11 +47,13 @@ for i in {1..100}; do
     sleep 0.05
 done
 sleep 0.15
-grim -g '120,120 64x64' -t ppm - | python3 -c '
-import sys
-b=sys.stdin.buffer.read().split(b"\n",3)[3]
-assert b[(32*64+32)*3:][:3]==bytes([221,42,75]), "static frame missing"
-assert b[:3]!=bytes([221,42,75]), "border not transparent"'
+grim -g '120,120 64x64' -t ppm - > "$d/frame.ppm"
+# P6 stores the raster as the last width * height * 3 bytes.
+[ "$(head -n 1 "$d/frame.ppm")" = P6 ]
+tail -c $((64*64*3)) "$d/frame.ppm" > "$d/rgb"
+pixel() { od -An -tx1 -j "$1" -N 3 "$d/rgb" | tr -d '[:space:]'; }
+[ "$(pixel $(((32*64+32)*3)))" = dd2a4b ] || { echo 'static frame missing' >&2; exit 1; }
+[ "$(pixel 0)" != dd2a4b ] || { echo 'border not transparent' >&2; exit 1; }
 timeout 6 "$device"
 grep -q 'drag_end origin=(180, 170)' "$d/pet.log"
 grep -q 'right_click' "$d/pet.log"

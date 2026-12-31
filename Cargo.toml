@@ -1,6 +1,7 @@
 [workspace]
 resolver = "2"
 members = [
+    "crates/meapet-addons",
     "crates/meapet-agent",
     "crates/meapet-audio",
     "crates/meapet-config",

@@ -1197,9 +1197,16 @@ mod runtime {
         /// Applies a named Live2D expression.
         pub fn set_expression(&mut self, name: &str) -> Result<(), WindowError> {
             self.gl_ctx.make_current()?;
-            self.model
-                .set_expression(name)
-                .map_err(|e| WindowError::Platform(format!("set_expression('{name}'): {e}")))?;
+            if let Err(err) = self.model.set_expression(name) {
+                // The original Mea model has motions, but no .exp3.json files.
+                // Keep custom model expressions first, then map the legacy moods.
+                match name {
+                    "happy" | "curious" => { self.trigger_motion("Idle", Some(0))?; }
+                    "angry" | "annoyed" => { self.trigger_motion("Angry", Some(0))?; }
+                    "neutral" | "001" | "011" | "012" => {}
+                    _ => return Err(WindowError::Platform(format!("set_expression('{name}'): {err}"))),
+                }
+            }
             self.active_expression = Some(name.to_string());
             Ok(())
         }

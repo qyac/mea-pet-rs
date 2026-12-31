@@ -1,5 +1,7 @@
 # MeaPet PC (Rust Rewrite)
 
+[Windows 独立版、Rust 开发和原生语音验收指南](docs/development.zh-CN.md)
+
 Lightweight, cross-platform (Windows & Linux X11/Wayland) desktop pet built in Rust with native transparent click-through rendering, optional Live2D Cubism Native integration, an on-demand Tauri v2 control panel, local SQLite memory & affection, multi-backend streaming chat (Direct LLM / Agent Link v1 / Hermes TUI Gateway / OpenClaw Gateway v4 / Companion MCP), privacy-first in-memory vision, local voice VAD/KWS/PTT, OneBot v11 channel + Hub, and low-latency TTS + WASAPI/ALSA audio playback.
 
 - **Status**: **Phase 0 Frozen** · **Phase 1 MVP Complete** · **Phase 2 Ecosystem & Audit Complete** · **Phase 3 (3A/3B/3C) Complete** · **Memory v2 Complete** (Verified on Windows x64)
@@ -7,7 +9,9 @@ Lightweight, cross-platform (Windows & Linux X11/Wayland) desktop pet built in R
 
 ---
 
-## Workspace Layout (18 Crates & Apps)
+## Workspace Layout (19 Crates & Apps)
+
+[`meapet-addons`](crates/meapet-addons) provides the interaction plugin registry, independent updates, rollback, and a command-line voice pack installer.
 
 ### Headless Core Crates (Verified 13/13 with 0 UI / Graphics / WebView Dependencies)
 
@@ -21,7 +25,7 @@ Lightweight, cross-platform (Windows & Linux X11/Wayland) desktop pet built in R
 | [`crates/meapet-agent`](crates/meapet-agent) | Unified `AgentBackend` covering **Agent Link v1** ([`docs/agent-link-v1.md`](docs/agent-link-v1.md)), **Hermes TUI Gateway** (JSON-RPC 2.0, `image.attach_bytes`, interactive approval refusal, `session.history` recovery), and **OpenClaw Gateway v4** (persistent Ed25519 identity, `v3` challenge signature, `chat.send` `attachments`, `maxPayload` enforcement) |
 | [`crates/meapet-mcp`](crates/meapet-mcp) | Companion MCP Streamable HTTP server ([`docs/backend-and-control.md`](docs/backend-and-control.md) §8): unified 4 tools, concrete IP literals (`127.0.0.1` default), single-IP allowlist, `Host`/`Origin` checks, constant-time Bearer (`>= 32` chars), rate limit, body cap, TLS + `WebPkiClientVerifier` mTLS |
 | [`crates/meapet-audio`](crates/meapet-audio) | `rodio`/`cpal` WAV & PCM playback, real-time 0–100% volume control, 150 ms `EchoGate`, bubble duration helper `max(min_bubble_ms, audio_duration_ms + 500)` |
-| [`crates/meapet-tts`](crates/meapet-tts) | Dynamic `sherpa-onnx` v2.0.1 C API loader, persistent `vits_infer.py --serve` subprocess, serialized fixed-seed `GptSovitsBackend` (`seed=0`), MiMo cloud TTS, non-LLM cross-language translation (max 3 attempts/segment), offline ONNX/VITS/GSV voice pack scanner, unified `TtsRouter`, honest `--doctor` |
+| [`crates/meapet-tts`](crates/meapet-tts) | Dynamic `sherpa-onnx` v2.0.1 C API loader, native ONNX Mea VITS, serialized fixed-seed `GptSovitsBackend` (`seed=0`), MiMo cloud TTS, non-LLM cross-language translation (max 3 attempts/segment), offline ONNX/VITS/GSV voice pack scanner, unified `TtsRouter`, honest `--doctor` |
 | [`crates/meapet-vision`](crates/meapet-vision) | Privacy-first in-memory PNG screen/window capture (Win32 GDI / Linux Wayland `grim` stdout pipe, zero disk writes, per-shot single-use consent lock, `allow_cloud` gate, Agent-mode no-relay policy), `enumerate_visible_windows`, Ollama/MiMo vision relay, proactive idle-only `Watcher` (default OFF) |
 | [`crates/meapet-voice`](crates/meapet-voice) | `EchoGate`-coupled 512-sample `VadSegmenter` (dynamic `sherpa-onnx` Silero VAD preferred + energy fallback), dynamic `sherpa-onnx` v2.0.1 offline/streaming ASR (`SenseVoice` / `Whisper` / `Zipformer`) + OpenAI-compatible HTTP ASR, streaming KWS wake-word (`SherpaKwsDetector` + `LiveKwsListener`), Win32 `RegisterHotKey` PTT (rejects bare keys, zero `WH_KEYBOARD_LL`), `cpal` live capture & diagnostics |
 | [`crates/meapet-onebot`](crates/meapet-onebot) | Zero-I/O CQ codec (exact unescape order, SSRF-safe placeholders), all 4 OneBot v11 transports (`forward_ws`, `reverse_ws`, `http_api`, `http_post`) + bidirectional Hub (17-action allowlist, 8 MiB cap, broadcast-before-filter, serial `PendingTurn` queue) |
@@ -59,7 +63,7 @@ Lightweight, cross-platform (Windows & Linux X11/Wayland) desktop pet built in R
 - **Live Release E2E Measurements**:
   - **Headless Dual-Process IPC (`meapet-desktop.exe --headless` ↔ `meapet-panel.exe --smoke-test`, 25× Ping)**: `connect=0.097 ms`, **`p50=0.022 ms / p95=0.039 ms / max=0.344 ms`**, `chinese_text_preserved=true`, exit `0`, `0` orphans.
   - **Live GUI Static Sprite (`meapet-desktop.exe`, tray + bubble + window state persistence)**: **`18.48 MiB`** Working Set, `p50=0.024 ms / p95=0.114 ms`, `pet_window_state.json` persisted cleanly on shutdown, `chinese_text_preserved=true`, exit `0`, `0` orphans.
-  - **Honest Diagnostics & Legacy Migration (`--doctor --doctor-format json`)**: verified on both clean dirs (`watcher.enabled=false`, `voice.asr=missing_model`, `tts.gpt_sovits=missing_python`, `voice.input_devices=4`, Schema v7 after Memory v2) and temp copies of legacy `config.example.json` (`config.v1.bak.json` created, `$ENV_VAR` preserved unexpanded).
+  - **Honest Diagnostics & Legacy Migration (`--doctor --doctor-format json`)**: verified on both clean dirs (`watcher.enabled=false`, `voice.asr=missing_model`, `voice.input_devices=4`, Schema v7 after Memory v2) and temp copies of legacy `config.example.json` (`config.v1.bak.json` created, `$ENV_VAR` preserved unexpanded).
 
 > **Unverified boundaries**: Linux/WSL2 runtime verification awaits a persistent Linux Rust toolchain in WSL2; live paid cloud API keys, live QQ OneBot clients, external ONNX/GSV weights, physical microphone capture, and desktop Chinese IME selection remain external runtime verification items.
 

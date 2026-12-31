@@ -138,6 +138,20 @@ fn main() {
                 "x86" => "x86",
                 other => panic!("Unsupported Windows architecture for Cubism Core: {other}"),
             };
+            if target_env == "gnu" {
+                // MinGW cannot use the static MSVC CRT. Use the SDK's C ABI import
+                // library and stage the matching DLL beside the Windows executable.
+                let dll_dir = sdk_dir.join("Core/dll/windows").join(win_arch);
+                let import = dll_dir.join("Live2DCubismCore.lib");
+                assert!(dll_dir.join("Live2DCubismCore.dll").is_file(), "Missing Cubism Core DLL");
+                println!("cargo:rerun-if-changed={}", import.display());
+                fs::copy(import, out_dir.join("libLive2DCubismCore.dll.a"))
+                    .expect("copy Cubism Native import library");
+                println!("cargo:rustc-link-search=native={}", out_dir.display());
+                println!("cargo:rustc-link-lib=dylib=Live2DCubismCore");
+                println!("cargo:rustc-link-lib=opengl32");
+                return;
+            }
             let crt_suffix = if use_static_crt { "MT" } else { "MD" };
             let lib_base = format!("Live2DCubismCore_{crt_suffix}");
             let lib_file = format!("{lib_base}.lib");

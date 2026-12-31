@@ -446,6 +446,7 @@ impl IpcClient {
     pub fn connect_with_timeout(endpoint: &str, timeout: Duration) -> Result<Self, IpcError> {
         let clean = sanitize_endpoint(endpoint);
         let address = endpoint_to_address(&clean);
+        let started = Instant::now();
         let (reader, writer) = platform::connect_client(&address, timeout)?;
 
         let stop = Arc::new(platform::StopSignal::new()?);
@@ -476,7 +477,7 @@ impl IpcClient {
                 );
             })?;
 
-        Ok(Self {
+        let client = Self {
             endpoint: clean,
             address,
             writer: Mutex::new(writer),
@@ -488,7 +489,12 @@ impl IpcClient {
             show_panel_rx: Mutex::new(Some(show_rx)),
             runtime_event_cb,
             reader_join: Some(reader_join),
-        })
+        };
+        // Opening a named pipe can succeed before the host has started its reader.
+        // Confirm that the peer speaks our protocol within the original connect
+        // budget before publishing the client to the panel.
+        client.ping(timeout.checked_sub(started.elapsed()).ok_or(IpcError::Timeout)?)?;
+        Ok(client)
     }
 
     /// Returns the sanitized logical endpoint name.
@@ -1513,6 +1519,15 @@ mod tests {
         assert_eq!(addr, r"\\.\pipe\meapet-ipc-gate3-test");
         #[cfg(unix)]
         assert!(addr.ends_with("/meapet-ipc-gate3-test.sock"));
+    }
+
+    #[test]
+    fn connection_waits_for_a_protocol_reply() {
+        let endpoint = format!("mea-wrong-protocol-{}", std::process::id());
+        let _server = IpcServer::bind(&endpoint, |req| PetToPanel::StateSnapshot {
+            id: req.id, state: crate::PetSnapshot::default(),
+        }).unwrap();
+        assert!(matches!(IpcClient::connect(&endpoint), Err(IpcError::UnexpectedReply(_))));
     }
 
     #[test]

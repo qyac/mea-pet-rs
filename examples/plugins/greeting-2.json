@@ -1,0 +1,9 @@
+{
+  "api": 1,
+  "id": "greeting",
+  "version": "1.1.0",
+  "reactions": [
+    { "zone": "upper", "text": "欢迎回来！今天过得怎么样？", "mood": "curious" },
+    { "zone": "lower_left", "text": "要一起休息一会儿吗？", "mood": "happy" }
+  ]
+}

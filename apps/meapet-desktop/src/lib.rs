@@ -336,6 +336,7 @@ fn resolve_launch_assets(
 #[derive(Clone, Debug, Default)]
 pub struct DesktopCliConfig {
     pub doctor: bool,
+    pub precache_interactions: bool,
     pub doctor_format: String,
     pub headless: bool,
     pub config_path: Option<PathBuf>,
@@ -365,6 +366,7 @@ pub fn print_usage() {
            (or `%APPDATA%\\MeaPet` / XDG data dir when running from Cargo `target/`).\n\
          \n\
          OPTIONS:\n\
+           --precache-interactions    Generate local Chinese or Japanese interaction WAVs\n\
            --doctor                   Run unified honest diagnostics across config, memory, backend, MCP, TTS, and audio\n\
            --doctor-format <json|text> Output format for --doctor (default: json)\n\
            --headless                 Run AppRuntime + local IPC server without opening GUI windows\n\
@@ -398,6 +400,7 @@ where
         match arg {
             "-h" | "--help" => return Ok(None),
             "--doctor" => cfg.doctor = true,
+            "--precache-interactions" => cfg.precache_interactions = true,
             "--doctor-format" => {
                 let v = iter
                     .next()
@@ -499,6 +502,16 @@ pub fn run_desktop(cli: DesktopCliConfig) -> Result<(), String> {
         cli.db_path = Some(default_data_dir.join("mea_memory.db"));
     }
 
+    if cli.precache_interactions {
+        let path = cli.config_path.as_deref().ok_or("缺少配置路径")?;
+        let raw = std::fs::read_to_string(path).map_err(|e|e.to_string())?;
+        let json = serde_json::from_str(&raw).map_err(|e|e.to_string())?;
+        let cfg = parse_or_migrate_value(json).map_err(|e|e.to_string())?.config;
+        let base = path.parent().unwrap_or(Path::new("."));
+        let count = tokio_rt.block_on(meapet_core::interaction::precache(cfg, base))?;
+        println!("Generated {count} new interaction clips");
+        return Ok(());
+    }
     if cli.doctor {
         let report = tokio_rt.block_on(run_cli_doctor(
             cli.config_path.as_deref(),
@@ -849,6 +862,18 @@ fn run_gui_host(
         }
     }));
 
+    let config_dir = cli
+        .config_path
+        .as_deref()
+        .and_then(Path::parent)
+        .filter(|p| !p.as_os_str().is_empty())
+        .or(portable_data_dir);
+    let current_exe = std::env::current_exe().ok();
+    let cwd = std::env::current_dir().ok();
+    let search_roots = collect_asset_search_roots(config_dir, current_exe.as_deref(), cwd.as_deref());
+    let render_roots = search_roots.clone();
+    let allow_switch = cli.sprite_path.is_none() && cli.live2d_model_path.is_none();
+    let runtime_for_reload = Arc::downgrade(&runtime);
     // Bridge AppRuntime events -> native transparent speech bubble + pet window + tray tooltip + IPC panel
     let mut rx = runtime.subscribe();
     let bubble_for_ev = Arc::clone(&bubble);
@@ -894,6 +919,30 @@ fn run_gui_host(
                         bubble_for_ev.show(detail.clone(), "neutral", Some(3000));
                     }
                 }
+                RuntimeEvent::ConfigReloaded { .. } => {
+                    let Some(runtime) = runtime_for_reload.upgrade() else { break };
+                    let cfg = runtime.config_snapshot();
+                    if let Some(ref ctrl) = *ctrl_for_ev.lock().unwrap_or_else(|e| e.into_inner()) {
+                        if allow_switch && cfg!(feature = "live2d") {
+                            if cfg.live2d.enabled {
+                                if let Some(model) = discover_live2d_model(&cfg.live2d, &render_roots) {
+                                    ctrl.switch_renderer(Some(model));
+                                } else {
+                                    bubble_for_ev.show("未找到 Live2D 模型，保留当前形象。", "neutral", Some(3500));
+                                }
+                            } else {
+                                ctrl.switch_renderer(None);
+                            }
+                        }
+                        ctrl.apply_display_tuning(
+                            Some(cfg.display.size_factor),
+                            Some(cfg.live2d.scale),
+                            Some(cfg.live2d.offset_x),
+                            Some(cfg.live2d.offset_y),
+                            Some(cfg.display.fps),
+                        );
+                    }
+                }
                 RuntimeEvent::DisplayUpdated {
                     size_factor,
                     live2d_scale,
@@ -934,15 +983,6 @@ fn run_gui_host(
         }
     });
 
-    let config_dir = cli
-        .config_path
-        .as_deref()
-        .and_then(Path::parent)
-        .filter(|p| !p.as_os_str().is_empty())
-        .or(portable_data_dir);
-    let current_exe = std::env::current_exe().ok();
-    let cwd = std::env::current_dir().ok();
-    let search_roots = collect_asset_search_roots(config_dir, current_exe.as_deref(), cwd.as_deref());
     let assets = resolve_launch_assets(&cli, &initial_cfg, &search_roots, cfg!(feature = "live2d"));
 
     let render_mode = if assets.live2d_model_path.is_some() {
@@ -967,19 +1007,10 @@ fn run_gui_host(
         ..PetSnapshot::default()
     }));
 
-    if let Some(limit_ms) = cli.exit_after_ms {
-        let ctrl_for_timer = Arc::clone(&control_slot);
-        tokio_rt.spawn(async move {
-            tokio::time::sleep(Duration::from_millis(limit_ms)).await;
-            for _ in 0..40 {
-                if let Some(ctrl) = ctrl_for_timer.lock().unwrap().clone() {
-                    ctrl.shutdown();
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(25)).await;
-            }
-        });
-    }
+    // Start the timer after the renderer is ready. Cold Cubism initialization
+    // can take longer than a short smoke-test lifetime.
+    let exit_after_ms = cli.exit_after_ms;
+    let timer_runtime = tokio_rt.handle().clone();
 
     let display_scale = if initial_cfg.display.scale.is_finite() && initial_cfg.display.scale > 0.0
     {
@@ -1066,6 +1097,13 @@ fn run_gui_host(
             *ipc_ready_slot.lock().unwrap() = Some(server);
         })),
         on_control_ready: Some(Arc::new(move |ctrl| {
+            if let Some(limit_ms) = exit_after_ms {
+                let timer_ctrl = ctrl.clone();
+                timer_runtime.spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(limit_ms)).await;
+                    timer_ctrl.shutdown();
+                });
+            }
             *ctrl_ready_slot.lock().unwrap() = Some(ctrl);
         })),
         on_render_source_ready: Some(Arc::new(move |actual_mode, used_embedded, fallback_reason| {
@@ -1140,7 +1178,7 @@ fn run_gui_host(
                 zone,
                 ..
             } => {
-                let _ = rt_for_pet_ev.trigger_pet_interaction(zone.as_str());
+                rt_for_pet_ev.schedule_pet_interaction(zone.as_str(), &handle_for_pet_ev);
             }
             PetEvent::DragEnd {
                 final_window_origin,
@@ -1183,7 +1221,7 @@ fn run_gui_host(
                         }
                     }
                     ContextMenuAction::PatHead => {
-                        let _ = rt.trigger_pet_interaction("upper");
+                        rt.schedule_pet_interaction("upper", &h);
                     }
                     ContextMenuAction::ToggleVoiceInput => {
                         if let Err(err) = rt.toggle_voice_input("toggle", &h) {

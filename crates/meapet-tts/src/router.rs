@@ -1,11 +1,11 @@
-//! Unified TTS policy router unifying `sherpa-onnx`, `vits_infer.py --serve`, and MiMo cloud TTS.
+//! Local VITS and GPT-SoVITS use native ONNX inference. MiMo is opt-in.
 //!
 //! Enforces `docs/backend-and-control.md` §6 language routing and honest `--doctor` reporting.
 //! Failures always return structured errors so the presentation state machine immediately falls
 //! back to text-only bubbles without blocking.
 
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use meapet_protocol::{canonical_tts_language, ReplySegment};
 use serde::{Deserialize, Serialize};
@@ -18,16 +18,13 @@ use crate::sherpa::{
 use crate::translation::{
     voice_text_language_relation, LanguageRelation, TranslationRouterConfig, TranslationService,
 };
-use crate::vits_subprocess::{
-    VitsServeClient, VitsStatus, VitsSubprocessConfig, VitsSynthesisParams,
-};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TtsEngineKind {
     Disabled,
     SherpaOnnx,
-    VitsSubprocess,
+    VitsOnnx,
     GptSovits,
     Mimo,
 }
@@ -38,7 +35,7 @@ impl TtsEngineKind {
             "mimo" => TtsEngineKind::Mimo,
             "sherpa" | "sherpa_onnx" | "onnx" | "onnx_local" => TtsEngineKind::SherpaOnnx,
             "gpt_sovits" | "gsv" => TtsEngineKind::GptSovits,
-            "vits" | "vits_subprocess" => TtsEngineKind::VitsSubprocess,
+            "vits" | "vits_subprocess" | "vits_onnx" => TtsEngineKind::VitsOnnx,
             _ => TtsEngineKind::Disabled,
         }
     }
@@ -47,7 +44,7 @@ impl TtsEngineKind {
         match self {
             TtsEngineKind::Disabled => "disabled",
             TtsEngineKind::SherpaOnnx => "sherpa_onnx",
-            TtsEngineKind::VitsSubprocess => "vits_subprocess",
+            TtsEngineKind::VitsOnnx => "vits_onnx",
             TtsEngineKind::GptSovits => "gpt_sovits",
             TtsEngineKind::Mimo => "mimo",
         }
@@ -66,12 +63,7 @@ pub struct TtsRouterConfig {
     pub sherpa_speaker_id: i32,
     pub sherpa_speed: f32,
     pub sherpa_num_threads: i32,
-    // vits_subprocess
-    pub vits_python: Option<PathBuf>,
-    pub vits_script: Option<PathBuf>,
-    pub vits_model: Option<PathBuf>,
-    pub vits_config: Option<PathBuf>,
-    pub vits_speaker: String,
+    pub vits_model_dir: Option<PathBuf>,
     // gpt_sovits
     pub gsv: GsvConfig,
     // mimo
@@ -91,11 +83,7 @@ impl Default for TtsRouterConfig {
             sherpa_speaker_id: 0,
             sherpa_speed: 1.0,
             sherpa_num_threads: 2,
-            vits_python: None,
-            vits_script: None,
-            vits_model: None,
-            vits_config: None,
-            vits_speaker: "Mea".to_string(),
+            vits_model_dir: None,
             gsv: GsvConfig::default(),
             mimo: MimoTtsConfig::default(),
             translation: TranslationRouterConfig::default(),
@@ -119,20 +107,19 @@ pub struct TtsDoctorReport {
     pub enabled: bool,
     pub active_engine: String,
     pub sherpa_onnx: SherpaStatus,
-    pub vits_subprocess: VitsStatus,
+    pub vits_onnx: SherpaStatus,
     pub gpt_sovits: GsvStatus,
     pub mimo: MimoStatus,
 }
 
 /// Unified TTS router with lazy backend initialization, strict language gating,
 /// and optional non-LLM cross-language translation.
+#[derive(Clone)]
 pub struct TtsRouter {
     config: TtsRouterConfig,
-    sherpa_engine: Mutex<Option<SherpaTtsEngine>>,
-    vits_client: Mutex<Option<VitsServeClient>>,
-    gsv_backend: Mutex<Option<GptSovitsBackend>>,
-    mimo_client: Mutex<Option<MimoTtsClient>>,
-    translator: TranslationService,
+    sherpa_engine: Arc<Mutex<Option<SherpaTtsEngine>>>,
+    mimo_client: Arc<Mutex<Option<MimoTtsClient>>>,
+    translator: Arc<TranslationService>,
 }
 
 impl TtsRouter {
@@ -140,11 +127,9 @@ impl TtsRouter {
         let translator = TranslationService::new(&config.translation);
         Self {
             config,
-            sherpa_engine: Mutex::new(None),
-            vits_client: Mutex::new(None),
-            gsv_backend: Mutex::new(None),
-            mimo_client: Mutex::new(None),
-            translator,
+            sherpa_engine: Arc::new(Mutex::new(None)),
+            mimo_client: Arc::new(Mutex::new(None)),
+            translator: Arc::new(translator),
         }
     }
 
@@ -165,8 +150,10 @@ impl TtsRouter {
             TtsEngineKind::Disabled => Vec::new(),
             TtsEngineKind::Mimo => vec!["zh-CN".to_string(), "en".to_string(), "ja".to_string()],
             TtsEngineKind::SherpaOnnx => vec!["zh-CN".to_string(), "en".to_string()],
-            TtsEngineKind::VitsSubprocess => vec!["ja".to_string(), "zh-CN".to_string()],
-            TtsEngineKind::GptSovits => vec!["zh-CN".to_string(), "ja".to_string(), "en".to_string()],
+            TtsEngineKind::VitsOnnx => vec!["zh-CN".to_string()],
+            TtsEngineKind::GptSovits => {
+                vec!["zh-CN".to_string(), "ja".to_string(), "en".to_string()]
+            }
         }
     }
 
@@ -207,8 +194,8 @@ impl TtsRouter {
         // Rule 1: `prefer_model_target_lang` checks voice_language & script alignment vs configured voice_lang
         if self.config.translation.prefer_model_target_lang && !target_cfg_lang.is_empty() {
             let lang_mismatch = !seg_lang.is_empty() && seg_lang != target_cfg_lang;
-            let script_mismatch =
-                voice_text_language_relation(raw_text, &target_cfg_lang) == LanguageRelation::Mismatch;
+            let script_mismatch = voice_text_language_relation(raw_text, &target_cfg_lang)
+                == LanguageRelation::Mismatch;
             if lang_mismatch || script_mismatch {
                 if let Some(translated) = self
                     .translator
@@ -231,7 +218,11 @@ impl TtsRouter {
                     .unwrap_or_else(|| self.config.voice_lang.clone());
                 if let Some(translated) = self
                     .translator
-                    .translate(&effective.voice_text, &effective.voice_language, &fallback_target)
+                    .translate(
+                        &effective.voice_text,
+                        &effective.voice_language,
+                        &fallback_target,
+                    )
                     .await
                 {
                     effective.voice_text = translated;
@@ -252,19 +243,31 @@ impl TtsRouter {
         match self.config.engine {
             TtsEngineKind::Disabled => Ok(None),
             TtsEngineKind::Mimo => self.synth_mimo(&effective).await.map(Some),
-            TtsEngineKind::SherpaOnnx => self.synth_sherpa(text).map(Some),
-            TtsEngineKind::VitsSubprocess => self.synth_vits(text).map(Some),
-            TtsEngineKind::GptSovits => self.synth_gsv(text, &effective.voice_language).map(Some),
+            engine => {
+                let router = self.clone();
+                tokio::task::spawn_blocking(move || {
+                    let text = effective.voice_text.trim();
+                    if engine == TtsEngineKind::GptSovits {
+                        router.synth_gsv(text, &effective.voice_language, &effective.mood)
+                    } else {
+                        router.synth_sherpa(text)
+                    }
+                })
+                .await
+                .map_err(|e| format!("TTS worker: {e}"))?
+                .map(Some)
+            }
         }
     }
 
-    fn synth_gsv(&self, text: &str, voice_language: &str) -> Result<RoutedAudio, String> {
-        let mut guard = self.gsv_backend.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.is_none() {
-            *guard = Some(GptSovitsBackend::new(self.config.gsv.clone()));
-        }
-        let backend = guard.as_ref().unwrap();
-        let out = backend.synthesize(text, voice_language)?;
+    fn synth_gsv(
+        &self,
+        text: &str,
+        voice_language: &str,
+        mood: &str,
+    ) -> Result<RoutedAudio, String> {
+        let backend = GptSovitsBackend::new(self.config.gsv.clone());
+        let out = backend.synthesize_with_mood(text, voice_language, mood)?;
         Ok(RoutedAudio {
             wav_bytes: out.wav_bytes,
             sample_rate: out.sample_rate,
@@ -309,73 +312,50 @@ impl TtsRouter {
         let mut guard = self.sherpa_engine.lock().unwrap_or_else(|e| e.into_inner());
         if guard.is_none() {
             let candidates = self.sherpa_library_candidates();
-            let model_dir = self
-                .config
-                .sherpa_model_dir
-                .as_deref()
-                .ok_or_else(|| "未配置 sherpa-onnx 模型目录".to_string())?;
+            let model_dir = if self.config.engine == TtsEngineKind::VitsOnnx {
+                self.config.vits_model_dir.as_deref()
+            } else {
+                self.config.sherpa_model_dir.as_deref()
+            }
+            .ok_or_else(|| "请指定对应的 ONNX 模型目录".to_string())?;
+            if self.config.engine == TtsEngineKind::VitsOnnx
+                && !model_dir.join("lexicon.txt").is_file()
+            {
+                return Err("Mea VITS 缺少中文词典 lexicon.txt".into());
+            }
             let mut model_cfg =
                 SherpaModelConfig::from_vits_dir(model_dir).map_err(|e| e.to_string())?;
             model_cfg.num_threads = self.config.sherpa_num_threads.max(1);
-            let engine = SherpaTtsEngine::load(&candidates, &model_cfg).map_err(|e| e.to_string())?;
+            let engine =
+                SherpaTtsEngine::load(&candidates, &model_cfg).map_err(|e| e.to_string())?;
             *guard = Some(engine);
         }
         let engine = guard.as_ref().unwrap();
+        let mea = self.config.engine == TtsEngineKind::VitsOnnx;
+        let normalized;
+        let input = if mea {
+            normalized = text.replace("……", "，").replace('…', "，");
+            &normalized
+        } else {
+            text
+        };
         let audio = engine
-            .synthesize(text, self.config.sherpa_speaker_id, self.config.sherpa_speed)
+            .synthesize(
+                input,
+                if mea {
+                    0
+                } else {
+                    self.config.sherpa_speaker_id
+                },
+                self.config.sherpa_speed,
+            )
             .map_err(|e| e.to_string())?;
         Ok(RoutedAudio {
             wav_bytes: audio.to_wav_bytes(),
             sample_rate: audio.sample_rate,
             duration_ms: audio.duration_ms,
             synthesis_ms: audio.synthesis_ms,
-            engine: TtsEngineKind::SherpaOnnx,
-        })
-    }
-
-    fn synth_vits(&self, text: &str) -> Result<RoutedAudio, String> {
-        let mut guard = self.vits_client.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.is_none() {
-            let py = self
-                .config
-                .vits_python
-                .clone()
-                .ok_or_else(|| "未配置 vits_python 路径".to_string())?;
-            let script = self
-                .config
-                .vits_script
-                .clone()
-                .ok_or_else(|| "未配置 vits_infer.py 脚本路径".to_string())?;
-            let mut cfg = VitsSubprocessConfig::new(py, script);
-            cfg.model_path = self.config.vits_model.clone();
-            cfg.config_path = self.config.vits_config.clone();
-            cfg.default_speaker = self.config.vits_speaker.clone();
-            *guard = Some(VitsServeClient::new(cfg));
-        }
-        let client = guard.as_mut().unwrap();
-        let tmp_wav = std::env::temp_dir().join(format!(
-            "meapet_vits_{}_{}.wav",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0)
-        ));
-        let params = VitsSynthesisParams {
-            speaker: Some(self.config.vits_speaker.clone()),
-            ..VitsSynthesisParams::default()
-        };
-        let res = client
-            .synthesize_to_wav(text, &tmp_wav, &params)
-            .map_err(|e| e.to_string());
-        let _ = std::fs::remove_file(&tmp_wav);
-        let out = res?;
-        Ok(RoutedAudio {
-            wav_bytes: out.wav_bytes,
-            sample_rate: out.sample_rate,
-            duration_ms: out.duration_ms,
-            synthesis_ms: out.synthesis_ms,
-            engine: TtsEngineKind::VitsSubprocess,
+            engine: self.config.engine,
         })
     }
 
@@ -388,19 +368,14 @@ impl TtsRouter {
         )
     }
 
-    /// Shuts down any running external subprocess (e.g., `vits_infer.py --serve`) cleanly.
     pub fn stop_workers(&self) {
-        if let Some(mut vits) = self
-            .vits_client
+        self.sherpa_engine
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .take()
-        {
-            vits.cancel_and_stop();
-        }
+            .take();
     }
 
-    /// Runs honest diagnostics across all three engines without faking readiness.
+    /// Runs honest diagnostics across all speech engines without faking readiness.
     pub fn doctor_report(&self) -> TtsDoctorReport {
         let sherpa_onnx = probe_sherpa(
             &self.sherpa_library_candidates(),
@@ -410,26 +385,12 @@ impl TtsRouter {
                 .filter(|p| !p.as_os_str().is_empty()),
         );
 
-        let vits_subprocess = match (&self.config.vits_python, &self.config.vits_script) {
-            (Some(py), Some(script))
-                if !py.as_os_str().is_empty() && !script.as_os_str().is_empty() =>
-            {
-                let mut cfg = VitsSubprocessConfig::new(py.clone(), script.clone());
-                cfg.model_path = self.config.vits_model.clone();
-                cfg.config_path = self.config.vits_config.clone();
-                VitsServeClient::probe(cfg)
-            }
-            (None, _) => VitsStatus::MissingPython {
-                path: "(unconfigured)".to_string(),
+        let vits_onnx = match self.config.vits_model_dir.as_deref() {
+            Some(dir) if !dir.join("lexicon.txt").is_file() => SherpaStatus::MissingModel {
+                path: dir.join("lexicon.txt").display().to_string(),
             },
-            (Some(py), _) if py.as_os_str().is_empty() => VitsStatus::MissingPython {
-                path: "(unconfigured)".to_string(),
-            },
-            _ => VitsStatus::MissingScript {
-                path: "(unconfigured)".to_string(),
-            },
+            dir => probe_sherpa(&self.sherpa_library_candidates(), dir),
         };
-
         let gpt_sovits = probe_gsv(&self.config.gsv);
         let mimo = probe_mimo(&self.config.mimo);
 
@@ -437,7 +398,7 @@ impl TtsRouter {
             enabled: self.config.enabled,
             active_engine: self.config.engine.as_str().to_string(),
             sherpa_onnx,
-            vits_subprocess,
+            vits_onnx,
             gpt_sovits,
             mimo,
         }

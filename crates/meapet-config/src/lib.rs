@@ -423,7 +423,7 @@ pub struct ReferenceAudioConfig {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct TtsConfig {
-    /// `"disabled"` | `"sherpa_onnx"` | `"vits_subprocess"` | `"mimo"`
+    /// `"disabled"` | `"sherpa_onnx"` | `"vits_onnx"` | `"gpt_sovits"` | `"mimo"`
     #[serde(default = "default_tts_engine")]
     pub engine: String,
     #[serde(default)]
@@ -464,22 +464,16 @@ pub struct TtsConfig {
     pub onnx_speed: f32,
     #[serde(default = "default_threads")]
     pub onnx_num_threads: i32,
-    // external persistent vits_infer.py --serve config
+    // Converted VITS bundle. Legacy checkpoint paths are retained only as migration metadata.
     #[serde(default)]
-    pub vits_python: String,
-    #[serde(default)]
-    pub vits_script: String,
+    pub vits_model_dir: String,
     #[serde(default)]
     pub vits_model: String,
     #[serde(default)]
     pub vits_config: String,
     #[serde(default = "default_vits_speaker")]
     pub vits_speaker: String,
-    // external GPT-SoVITS subprocess config (Phase 3C)
-    #[serde(default)]
-    pub gsv_python: String,
-    #[serde(default)]
-    pub gsv_script: String,
+    // Native GPT-SoVITS ONNX model directory
     #[serde(default)]
     pub gsv_root: String,
     #[serde(default)]
@@ -566,13 +560,10 @@ impl Default for TtsConfig {
             onnx_speaker: 0,
             onnx_speed: 1.0,
             onnx_num_threads: 2,
-            vits_python: String::new(),
-            vits_script: String::new(),
+            vits_model_dir: String::new(),
             vits_model: String::new(),
             vits_config: String::new(),
             vits_speaker: default_vits_speaker(),
-            gsv_python: String::new(),
-            gsv_script: String::new(),
             gsv_root: String::new(),
             gsv_gpt_path: String::new(),
             gsv_sovits_path: String::new(),
@@ -685,7 +676,7 @@ fn default_live2d_dir() -> String {
     "./live2d/model/mea_live2d".to_string()
 }
 fn default_live2d_scale() -> f32 {
-    0.15
+    1.0
 }
 
 impl Default for Live2dConfig {
@@ -863,6 +854,11 @@ impl ConfigV2 {
         copy.llm.agent.auth_token = redact_secret_for_display(&copy.llm.agent.auth_token);
         copy.agent_control.auth_token = redact_secret_for_display(&copy.agent_control.auth_token);
         copy.tts.api_key = redact_secret_for_display(&copy.tts.api_key);
+        if let Some(Value::String(key)) = copy.click_feedback.extra.get_mut("crawler")
+            .and_then(|v| v.get_mut("api_key"))
+        {
+            *key = redact_secret_for_display(key);
+        }
         copy.vision = copy.vision.redacted();
         copy.voice_input = copy.voice_input.redacted();
         copy.onebot = copy.onebot.redacted();
@@ -885,6 +881,13 @@ impl ConfigV2 {
             &existing.agent_control.auth_token,
         );
         restore_if_masked(&mut self.tts.api_key, &existing.tts.api_key);
+        if let Some(Value::String(key)) = self.click_feedback.extra.get_mut("crawler")
+            .and_then(|v| v.get_mut("api_key"))
+        {
+            let prev = existing.click_feedback.extra.get("crawler")
+                .and_then(|v| v.get("api_key")).and_then(Value::as_str).unwrap_or_default();
+            restore_if_masked(key, prev);
+        }
         restore_if_masked(&mut self.vision.api_key, &existing.vision.api_key);
         restore_if_masked(
             &mut self.voice_input.asr.api_key,
@@ -1090,6 +1093,44 @@ mod tests {
         let out2 = parse_or_migrate_value(hermes_old).unwrap();
         assert_eq!(out2.config.llm.mode, "agent");
         assert_eq!(out2.config.llm.agent.base_url, "ws://127.0.0.1:9119/api/ws");
+    }
+
+    #[test]
+    fn local_speech_migration_keeps_models_and_discards_interpreter_paths() {
+        for version in [1, 2] {
+            let migrated = parse_or_migrate_value(serde_json::json!({
+                "schema_version":version, "tts":{"engine":"vits_subprocess","vits_python":"obsolete.exe",
+                    "gsv_python":"obsolete.exe","gpt_model":"mea.ckpt","sovits_model":"mea.pth",
+                    "gsv_top_k":12,"vits_model_dir":"voice"}
+            })).unwrap().config;
+            assert_eq!(migrated.tts.engine, "vits_onnx");
+            assert_eq!(migrated.tts.vits_model_dir, "voice");
+            assert_eq!(migrated.tts.gsv_top_k, 12);
+            if version == 1 {
+                assert_eq!(migrated.tts.gsv_gpt_path, "mea.ckpt");
+                assert_eq!(migrated.tts.gsv_sovits_path, "mea.pth");
+            }
+            assert!(!serde_json::to_string(&migrated).unwrap().contains("obsolete.exe"));
+        }
+    }
+
+    #[test]
+    fn migration_keeps_legacy_click_settings_and_switches_only_the_python_feed() {
+        let legacy = serde_json::json!({
+            "click_feedback": {"crawler":{"api_key":"secret"}, "weights":{"preset":100}},
+            "update": {"release_api_url":"https://api.github.com/repos/NekoHome-Studio/mea-pet-public/releases/latest"}
+        });
+        let original = parse_or_migrate_value(legacy).unwrap().config;
+        assert!(original.update.release_api_url.contains("/suan-11/mea-pet-rs/"));
+        let mut panel = original.redacted();
+        assert_eq!(panel.click_feedback.extra["crawler"]["api_key"], "***");
+        panel.restore_redacted_secrets(&original);
+        let mut val = serde_json::to_value(panel).unwrap();
+        assert_eq!(val["click_feedback"]["crawler"]["api_key"], "secret");
+        assert_eq!(val["click_feedback"]["weights"]["preset"], 100);
+        val["update"]["release_api_url"] = "https://example.org/releases".into();
+        let reloaded = parse_or_migrate_value(val).unwrap().config;
+        assert_eq!(reloaded.update.release_api_url, "https://example.org/releases");
     }
 
     #[test]

@@ -40,6 +40,9 @@ pub struct ClickFeedbackConfig {
     /// Optional writable user override directory (`voice_cache/`).
     #[serde(default)]
     pub voice_cache_dir: String,
+    /// Crawler, poetry and weights. Each network source requires separate opt-in and consent.
+    #[serde(flatten)]
+    pub extra: std::collections::BTreeMap<String, serde_json::Value>,
 }
 
 impl Default for ClickFeedbackConfig {
@@ -49,6 +52,7 @@ impl Default for ClickFeedbackConfig {
             cooldown_ms: default_click_cooldown_ms(),
             interaction_voices_dir: default_interaction_voices_dir(),
             voice_cache_dir: String::new(),
+            extra: Default::default(),
         }
     }
 }
@@ -205,12 +209,23 @@ impl Default for TtsTranslationConfig {
 }
 
 fn default_update_api_url() -> String {
-    "https://api.github.com/repos/NekoHome-Studio/mea-pet-public/releases/latest".to_string()
+    "https://api.github.com/repos/suan-11/mea-pet-rs/releases/latest".to_string()
+}
+
+fn read_update_url<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    let url = String::deserialize(d)?;
+    // Older v2 configs also persisted the Python release feed. Keep custom feeds intact.
+    if url.trim().trim_end_matches('/').eq_ignore_ascii_case(
+        "https://api.github.com/repos/NekoHome-Studio/mea-pet-public/releases/latest",
+    ) {
+        return Ok(default_update_api_url());
+    }
+    Ok(url)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UpdateConfig {
-    #[serde(default = "default_update_api_url")]
+    #[serde(default = "default_update_api_url", deserialize_with = "read_update_url")]
     pub release_api_url: String,
     #[serde(default)]
     pub include_prerelease: bool,
@@ -682,7 +697,9 @@ pub fn detect_preset_by_url(url: &str) -> Option<ProviderPreset> {
 // Phase 3C: Fail-Closed Update Protection Policy (`update_policy`)
 // =========================================================================
 
-pub const PROTECTED_FILES: &[&str] = &["config.json"];
+pub const PROTECTED_FILES: &[&str] = &[
+    "config.json", "config.v1.bak.json", PET_WINDOW_STATE_FILENAME, WIZARD_WINDOW_STATE_FILENAME,
+];
 pub const PROTECTED_FILE_PREFIXES: &[&str] = &["mea_memory.db"];
 pub const PROTECTED_DIRS: &[&str] = &[
     "logs",
@@ -694,6 +711,9 @@ pub const PROTECTED_DIRS: &[&str] = &[
 
 pub const UPDATE_PROTECTED: &[&str] = &[
     "config.json",
+    "config.v1.bak.json",
+    PET_WINDOW_STATE_FILENAME,
+    WIZARD_WINDOW_STATE_FILENAME,
     "mea_memory.db*",
     "logs/",
     "voice_cache/",
@@ -790,6 +810,10 @@ where
             violations.push(format!("{rel}（含 .. 逃逸）"));
             continue;
         }
+        if norm.contains([':', '\0']) || norm.split('/').any(|part| part.ends_with(['.', ' '])) {
+            violations.push(format!("{rel}（路径含歧义）"));
+            continue;
+        }
         if is_protected_relpath(&norm) {
             violations.push(rel.to_string());
         }
@@ -849,6 +873,10 @@ mod tests {
 
     #[test]
     fn update_policy_blocks_protected_user_data_and_traversal() {
+        for rel in ["config.v1.bak.json", "pet_window_state.json", "wizard_window_state.json",
+                    "_internal/./addons/x", "addons./x", "config.json:stream"] {
+            assert!(assert_update_safe([rel]).is_err(), "{rel}");
+        }
         assert!(is_protected_relpath("config.json"));
         assert!(is_protected_relpath("_internal\\CONFIG.JSON"));
         assert!(is_protected_relpath("mea_memory.db-wal"));

@@ -13,7 +13,6 @@ live2d = ["meapet-pet-window/live2d"]
 [dependencies]
 meapet-config = { path = "../../crates/meapet-config" }
 meapet-core = { path = "../../crates/meapet-core" }
-meapet-layer-shell = { path = "../../crates/meapet-layer-shell" }
 meapet-memory = { path = "../../crates/meapet-memory" }
 meapet-pet-window = { path = "../../crates/meapet-pet-window" }
 meapet-protocol = { path = "../../crates/meapet-protocol" }
@@ -21,6 +20,9 @@ meapet-vision = { path = "../../crates/meapet-vision" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+meapet-layer-shell = { path = "../../crates/meapet-layer-shell" }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 windows-sys = { version = "0.59", features = [

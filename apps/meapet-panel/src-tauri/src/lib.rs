@@ -661,13 +661,17 @@ fn trigger_watch_now(
 }
 
 #[tauri::command]
-fn test_connectivity(
+async fn test_connectivity(
     target: String,
     app: AppHandle,
     state: State<'_, PanelIpcState>,
 ) -> Result<serde_json::Value, String> {
     let client = state.connect_or_get(&app, None)?;
-    execute_json_command(&client, PanelCommand::TestConnectivity { target })
+    tauri::async_runtime::spawn_blocking(move || {
+        execute_json_command(&client, PanelCommand::TestConnectivity { target })
+    })
+    .await
+    .map_err(|err| err.to_string())?
 }
 
 #[tauri::command]
@@ -686,6 +690,18 @@ fn list_provider_presets(
 ) -> Result<serde_json::Value, String> {
     let client = state.connect_or_get(&app, None)?;
     execute_json_command(&client, PanelCommand::ListProviderPresets)
+}
+
+#[tauri::command]
+fn manage_plugin(
+    action: String,
+    plugin_id: String,
+    package: String,
+    app: AppHandle,
+    state: State<'_, PanelIpcState>,
+) -> Result<serde_json::Value, String> {
+    let client = state.connect_or_get(&app, None)?;
+    execute_json_command(&client, PanelCommand::ManagePlugin { action, plugin_id, package })
 }
 
 #[tauri::command]
@@ -763,8 +779,13 @@ fn execute_json_command(
     client: &IpcClient,
     cmd: PanelCommand,
 ) -> Result<serde_json::Value, String> {
+    let timeout = match &cmd {
+        PanelCommand::TestConnectivity { target } if matches!(target.as_str(), "tts" | "tts_audition") => 615,
+        PanelCommand::TestConnectivity { .. } => 65,
+        _ => 6,
+    };
     match client
-        .send_command_and_wait_reply(cmd, Duration::from_secs(6))
+        .send_command_and_wait_reply(cmd, Duration::from_secs(timeout))
         .map_err(format_ipc_error)?
     {
         PetToPanel::JsonResponse {
@@ -1250,6 +1271,7 @@ pub fn run_gui(cfg: PanelCliConfig) -> Result<(), String> {
             trigger_watch_now,
             test_connectivity,
             check_updates,
+            manage_plugin,
             list_provider_presets,
             list_voice_packs,
             list_windows,

@@ -41,62 +41,51 @@ pub fn inspect_voice_pack_dir(dir: &Path) -> Option<VoicePackInfo> {
         .unwrap_or("voice-pack")
         .to_string();
 
-    let has_onnx = entries.iter().any(|n| n.to_ascii_lowercase().ends_with(".onnx"));
-    let has_tokens = entries.iter().any(|n| n.eq_ignore_ascii_case("tokens.txt"));
-    if has_onnx || has_tokens {
-        let mut missing = Vec::new();
-        if !has_onnx {
-            missing.push("*.onnx".to_string());
-        }
-        if !has_tokens {
-            missing.push("tokens.txt".to_string());
-        }
-        return Some(VoicePackInfo {
-            kind: "sherpa_onnx".to_string(),
-            name,
-            path: dir.display().to_string(),
-            ready: missing.is_empty(),
-            files_found: entries,
-            missing_files: missing,
-        });
+    let has_ext = |ext: &str| {
+        entries
+            .iter()
+            .any(|n| n.to_ascii_lowercase().ends_with(ext))
+    };
+    if matches!(name.as_str(), "voice_kws" | "voice_vad" | "voice_asr") {
+        return None;
     }
-
-    let has_ckpt = entries.iter().any(|n| n.to_ascii_lowercase().ends_with(".ckpt"));
-    let has_pth = entries.iter().any(|n| n.to_ascii_lowercase().ends_with(".pth"));
-    let has_config = entries.iter().any(|n| n.eq_ignore_ascii_case("config.json"));
-    if has_ckpt {
-        let mut missing = Vec::new();
-        if !has_pth {
-            missing.push("*.pth (SoVITS weights)".to_string());
-        }
-        return Some(VoicePackInfo {
-            kind: "gpt_sovits".to_string(),
-            name,
-            path: dir.display().to_string(),
-            ready: missing.is_empty(),
-            files_found: entries,
-            missing_files: missing,
-        });
+    let gsv = has_ext(".ckpt")
+        || dir.join("t2s_encoder.onnx").is_file()
+        || dir.join("t2s_s_decoder.onnx").is_file()
+        || name == "gpt-sovits";
+    let vits = name == "mea-vits"
+        || name.starts_with("vits-")
+        || has_ext(".pth")
+        || dir.join("config.json").is_file() && !has_ext(".onnx");
+    let (kind, required): (&str, &[&str]) = if gsv {
+        ("gpt_sovits", crate::gsv::GSV_FILES)
+    } else if vits {
+        ("vits", &["model.onnx", "tokens.txt", "lexicon.txt"])
+    } else if has_ext(".onnx") || dir.join("tokens.txt").is_file() {
+        ("sherpa_onnx", &["tokens.txt"])
+    } else {
+        return None;
+    };
+    let mut missing_files: Vec<String> = required
+        .iter()
+        .filter(|f| {
+            !dir.join(f)
+                .metadata()
+                .is_ok_and(|m| m.is_file() && m.len() > 0)
+        })
+        .map(|f| f.to_string())
+        .collect();
+    if kind == "sherpa_onnx" && !has_ext(".onnx") {
+        missing_files.push("*.onnx".into());
     }
-    if has_pth || has_config {
-        let mut missing = Vec::new();
-        if !has_pth {
-            missing.push("*.pth".to_string());
-        }
-        if !has_config {
-            missing.push("config.json".to_string());
-        }
-        return Some(VoicePackInfo {
-            kind: "vits".to_string(),
-            name,
-            path: dir.display().to_string(),
-            ready: missing.is_empty(),
-            files_found: entries,
-            missing_files: missing,
-        });
-    }
-
-    None
+    Some(VoicePackInfo {
+        kind: kind.into(),
+        name,
+        path: dir.display().to_string(),
+        ready: missing_files.is_empty(),
+        files_found: entries,
+        missing_files,
+    })
 }
 
 /// Scans candidate root directories (plus 1-level subdirectories) for offline voice packs.
@@ -166,13 +155,27 @@ mod tests {
 
         let gsv = packs.iter().find(|p| p.name == "mea-gsv").unwrap();
         assert_eq!(gsv.kind, "gpt_sovits");
-        assert!(gsv.ready);
+        assert!(!gsv.ready);
+        for file in crate::gsv::GSV_FILES {
+            fs::write(gsv_dir.join(file), b"fixture").unwrap();
+        }
+        assert!(inspect_voice_pack_dir(&gsv_dir).unwrap().ready);
 
         let broken = packs.iter().find(|p| p.name == "broken-vits").unwrap();
         assert_eq!(broken.kind, "vits");
         assert!(!broken.ready);
-        assert_eq!(broken.missing_files, vec!["*.pth"]);
-
+        assert_eq!(
+            broken.missing_files,
+            vec!["model.onnx", "tokens.txt", "lexicon.txt"]
+        );
+        let bundle = root.join("mea-vits");
+        fs::create_dir(&bundle).unwrap();
+        for file in ["model.onnx", "tokens.txt"] {
+            fs::write(bundle.join(file), b"fixture").unwrap();
+        }
+        assert!(!inspect_voice_pack_dir(&bundle).unwrap().ready);
+        fs::write(bundle.join("lexicon.txt"), b"fixture").unwrap();
+        assert!(inspect_voice_pack_dir(&bundle).unwrap().ready);
         let _ = fs::remove_dir_all(&root);
     }
 }
