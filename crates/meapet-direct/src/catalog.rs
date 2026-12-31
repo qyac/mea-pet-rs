@@ -3,11 +3,67 @@ use super::{provider_headers, DirectClient, DirectClientConfig, DirectError, Dir
 use meapet_protocol::ErrorCategory;
 use reqwest::{header::ACCEPT, redirect::Policy};
 use serde_json::Value;
-use std::{collections::HashSet, error::Error, io, time::Duration};
+use std::{
+    collections::{BTreeMap, HashSet},
+    error::Error,
+    io,
+    time::Duration,
+};
 
 const MAX_BYTES: usize = 4 * 1024 * 1024;
 const TOO_LARGE: &str = "模型列表过大，可以手填模型名。";
 const BAD_FORMAT: &str = "无法识别模型列表，可以手填模型名。";
+
+#[derive(Debug, Default, serde::Serialize)]
+pub struct ModelCatalog {
+    pub models: Vec<String>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub limits: BTreeMap<String, ReportedLimits>,
+}
+
+#[derive(Debug, Default, PartialEq, Eq, serde::Serialize)]
+pub struct ReportedLimits {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub context_window: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_output_tokens: Option<u32>,
+}
+
+fn positive(n: &Value) -> Option<u32> {
+    n.as_u64()
+        .and_then(|v| v.try_into().ok())
+        .or_else(|| n.as_str()?.trim().parse().ok())
+        .filter(|v| *v > 0)
+}
+
+impl ReportedLimits {
+    fn parse(row: &Value) -> Self {
+        // Never substitute an output limit or infer a window from the model ID.
+        let context_window = [
+            &row["context_window"],
+            &row["meta"]["n_ctx"],
+            &row["n_ctx"],
+            &row["context_length"],
+            &row["max_context_length"],
+            &row["max_model_len"],
+            &row["limit"]["context"],
+        ]
+        .into_iter()
+        .find_map(positive);
+        let max_output_tokens = [
+            &row["max_output_tokens"],
+            &row["max_completion_tokens"],
+            &row["top_provider"]["max_completion_tokens"],
+            &row["limit"]["output"],
+        ]
+        .into_iter()
+        .find_map(positive);
+        Self {
+            context_window,
+            max_output_tokens,
+        }
+    }
+}
 
 impl DirectClientConfig {
     pub fn catalog_endpoint(&self) -> String {
@@ -20,6 +76,10 @@ impl DirectClientConfig {
 
     /// One GET without following redirects, submitting chat data or retrying.
     pub async fn provider_catalog(&self) -> Result<Vec<String>, DirectError> {
+        Ok(self.catalog_with_limits().await?.models)
+    }
+
+    pub async fn catalog_with_limits(&self) -> Result<ModelCatalog, DirectError> {
         let headers = provider_headers(self)?;
         let mut response = DirectClient::http_client(self, Policy::none())?
             .get(self.catalog_endpoint())
@@ -65,7 +125,7 @@ fn protocol_error(message: &str) -> DirectError {
     DirectError::new(ErrorCategory::Protocol, message, false)
 }
 
-fn offered_models(body: &Value, ollama: bool) -> Result<Vec<String>, DirectError> {
+fn offered_models(body: &Value, ollama: bool) -> Result<ModelCatalog, DirectError> {
     let rows = if ollama {
         body["models"].as_array()
     } else {
@@ -77,7 +137,7 @@ fn offered_models(body: &Value, ollama: bool) -> Result<Vec<String>, DirectError
     }
     .ok_or_else(|| protocol_error(BAD_FORMAT))?;
     let mut seen = HashSet::new();
-    let mut names = Vec::new();
+    let mut catalog = ModelCatalog::default();
     for row in rows {
         let id = if ollama {
             row["model"].as_str()
@@ -93,16 +153,20 @@ fn offered_models(body: &Value, ollama: bool) -> Result<Vec<String>, DirectError
             continue;
         };
         if seen.insert(id) {
-            if names.len() == 4096 {
+            if catalog.models.len() == 4096 {
                 return Err(protocol_error(TOO_LARGE));
             }
-            names.push(id.to_owned());
+            catalog.models.push(id.to_owned());
+            let limits = ReportedLimits::parse(row);
+            if limits != ReportedLimits::default() {
+                catalog.limits.insert(id.to_owned(), limits);
+            }
         }
     }
-    if names.is_empty() && !rows.is_empty() {
+    if catalog.models.is_empty() && !rows.is_empty() {
         return Err(protocol_error(BAD_FORMAT));
     }
-    Ok(names)
+    Ok(catalog)
 }
 
 // Never expose reqwest's error text, a URL or an upstream error body to the panel.
@@ -133,7 +197,7 @@ fn connection_reason(error: &(dyn Error + 'static)) -> &'static str {
         }
         if let Some(io) = cause.downcast_ref::<io::Error>() {
             if io.kind() == io::ErrorKind::ConnectionRefused {
-                return "服务拒绝连接，请检查地址和端口。";
+                return "连接被拒绝，请检查服务地址和代理端口。";
             }
             // hyper-rustls can nest a TLS error inside two io::Errors.
             if let Some(inner) = io.get_ref() {
@@ -154,6 +218,28 @@ fn connection_reason(error: &(dyn Error + 'static)) -> &'static str {
 mod tests {
     use super::*;
     use reqwest::dns::{Name, Resolve, Resolving};
+
+    #[test]
+    fn catalog_keeps_only_exact_reported_limits() {
+        let catalog = offered_models(
+            &serde_json::json!({"data":[
+                {"id":"named-1M"},
+                {"id":"named","context_window":32768,"max_output_tokens":6144},
+                {"id":"output-only","max_output_tokens":393216,"context_window":0},
+                {"id":"other","context_length":"1048576","max_completion_tokens":-1},
+                {"id":"__proto__","max_tokens":512}
+            ]}),
+            false,
+        )
+        .unwrap();
+        assert_eq!(catalog.models.len(), 5);
+        assert_eq!(catalog.limits.len(), 3);
+        assert_eq!(catalog.limits["named"].context_window, Some(32768));
+        assert_eq!(catalog.limits["named"].max_output_tokens, Some(6144));
+        assert_eq!(catalog.limits["output-only"].context_window, None);
+        assert_eq!(catalog.limits["other"].context_window, Some(1_048_576));
+        assert_eq!(catalog.limits["other"].max_output_tokens, None);
+    }
 
     #[test]
     fn catalog_paths_never_strip_the_host() {

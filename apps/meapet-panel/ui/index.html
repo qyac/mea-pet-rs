@@ -327,7 +327,7 @@
               <div class="field-group">
                 <label for="cfg-provider-preset" class="field-label">服务商</label>
                 <select id="cfg-provider-preset" class="select-input">
-                  <option value="">自定义 / 保持当前地址</option>
+                  <option value="">自定义</option>
                 </select>
               </div>
 
@@ -368,7 +368,12 @@
               </div>
 
               <div class="field-group">
-                <label for="cfg-direct-max-tokens" class="field-label">最大回复长度 (max_tokens)</label>
+                <label for="cfg-direct-context" class="field-label">上下文（tokens）</label>
+                <input id="cfg-direct-context" type="number" min="1" max="4294967295" step="1" class="text-input mono" value="1048576" />
+              </div>
+
+              <div class="field-group">
+                <label for="cfg-direct-max-tokens" class="field-label">单次回复上限（tokens）</label>
                 <input id="cfg-direct-max-tokens" type="number" min="64" max="131072" step="64" class="text-input mono" value="2048" />
               </div>
 

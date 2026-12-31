@@ -20,6 +20,7 @@ use serde_json::{json, Map, Value};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
+pub use catalog::{ModelCatalog, ReportedLimits};
 pub use embedding::{EmbeddingClient, EmbeddingClientConfig, EmbeddingProtocol};
 pub use types::{
     validate_base_url, CanonicalChatRequest, CanonicalMessage, ContentPart, DirectClientConfig,
@@ -552,7 +553,6 @@ fn build_request_spec(
                 "options": {
                     "temperature": req.temperature,
                     "num_predict": req.max_tokens,
-                    "num_ctx": 8192,
                 }
             });
             if let Some(ref fmt) = req.response_format {

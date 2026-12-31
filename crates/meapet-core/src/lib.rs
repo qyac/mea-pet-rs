@@ -2165,6 +2165,9 @@ impl AppRuntime {
         presentation: &mut TurnPresentation,
         tts_router: &Arc<TtsRouter>,
     ) -> Result<(), (ErrorCategory, String)> {
+        if cfg.llm.direct.model.trim().is_empty() {
+            return Err((ErrorCategory::Protocol, "请先选择或填写模型名。".into()));
+        }
         let client = provider::client_config(&cfg.llm.direct)
             .and_then(DirectClient::new)
             .map_err(|e| (e.category, e.safe_message))?;
@@ -2240,6 +2243,7 @@ impl AppRuntime {
         let mut req = CanonicalChatRequest::new(cfg.llm.direct.model.clone(), messages);
         req.temperature = cfg.llm.direct.temperature;
         req.max_tokens = cfg.llm.direct.max_tokens;
+        provider::apply_model_limits(&cfg.llm.direct, &mut req);
 
         let (tx, mut rx) = mpsc::channel(64);
         let cancel = token.cancellation_token();
@@ -2673,6 +2677,10 @@ impl AppRuntime {
                         .unwrap_or_else(|| format!("不支持或未启动的 Agent 类型: {}", cfg.llm.agent.kind)),
                 },
             }
+        } else if cfg.llm.direct.model.trim().is_empty() {
+            BackendDoctorStatus::InvalidConfig {
+                reason: "请先选择或填写模型名。".into(),
+            }
         } else {
             match DirectProtocol::parse(&cfg.llm.direct.protocol) {
                 Ok(proto) => match meapet_direct::validate_base_url(&cfg.llm.direct.api_base) {
@@ -2971,11 +2979,11 @@ impl AppRuntime {
             PanelCommand::ListProviderModels { draft } => {
                 let saved = self.config_snapshot();
                 match rt_handle.block_on(provider::list_models(&saved.llm.direct, draft)) {
-                    Ok(models) => PetToPanel::JsonResponse {
+                    Ok(catalog) => PetToPanel::JsonResponse {
                         id,
                         ok: true,
                         detail: "ok".to_string(),
-                        payload: json!({ "models": models }),
+                        payload: json!(catalog),
                     },
                     Err(error) => PetToPanel::JsonResponse {
                         id,
@@ -4003,13 +4011,17 @@ mod tests {
         );
         let app = Router::new().route(
             "/v1/chat/completions",
-            post(move || async move {
-                (
-                    StatusCode::OK,
-                    [("content-type", "text/event-stream")],
-                    sse_body,
-                )
-            }),
+            post(
+                move |axum::Json(body): axum::Json<serde_json::Value>| async move {
+                    assert_eq!(body["model"], "fixture");
+                    assert_eq!(body["max_tokens"], 384);
+                    (
+                        StatusCode::OK,
+                        [("content-type", "text/event-stream")],
+                        sse_body,
+                    )
+                },
+            ),
         );
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -4023,8 +4035,20 @@ mod tests {
         let mut cfg = rt.config_snapshot();
         cfg.llm.mode = "direct".to_string();
         cfg.llm.direct.protocol = "openai_chat".to_string();
+        cfg.llm.direct.model = "fixture".into();
         cfg.llm.direct.api_base = format!("http://{addr}/v1");
         cfg.llm.direct.api_key = "test-key".to_string();
+        cfg.llm
+            .direct
+            .model_limits
+            .push(meapet_config::DirectModelLimits {
+                model: cfg.llm.direct.model.clone(),
+                protocol: cfg.llm.direct.protocol.clone(),
+                api_base: cfg.llm.direct.api_base.clone(),
+                reported_context: Some(32_768),
+                max_output_tokens: Some(384),
+                ..Default::default()
+            });
         cfg.tts.enabled = false;
         rt.reload_config(cfg).await.unwrap();
 
@@ -4104,6 +4128,7 @@ mod tests {
             .await
             .unwrap();
         let mut cfg = rt.config_snapshot();
+        cfg.llm.direct.model = "fixture".into();
         cfg.llm.direct.api_base = format!("http://{addr}/v1");
         cfg.llm.direct.api_key = "k".to_string();
         // Enable MiMo TTS with NO API key -> guaranteed failure -> must fall back to text bubble!
@@ -4420,6 +4445,7 @@ mod tests {
 
         let mut cfg = rt.config_snapshot();
         cfg.llm.mode = "direct".to_string();
+        cfg.llm.direct.model = "fixture".into();
         cfg.llm.direct.api_base = format!("http://{llm_addr}/v1");
         cfg.llm.direct.api_key = "test-key".to_string();
         cfg.vision.enabled = true;
@@ -4729,6 +4755,7 @@ mod tests {
         let mut cfg = rt.config_snapshot();
         cfg.llm.mode = "direct".to_string();
         cfg.llm.direct.protocol = "openai_chat".to_string();
+        cfg.llm.direct.model = "fixture".into();
         cfg.llm.direct.api_base = format!("http://{addr}/v1");
         cfg.llm.direct.api_key = "test-phase3-key".to_string();
         cfg.tts.enabled = false;
@@ -5018,6 +5045,7 @@ mod tests {
         let mut cfg = rt.config_snapshot();
         cfg.llm.mode = "direct".to_string();
         cfg.llm.direct.protocol = "openai_chat".to_string();
+        cfg.llm.direct.model = "fixture".into();
         cfg.llm.direct.api_base = format!("http://{addr}/v1");
         cfg.llm.direct.api_key = "test-key".to_string();
         cfg.tts.enabled = false;

@@ -1,6 +1,9 @@
 //! Direct settings used by chat, saved probes and read-only model discovery.
 use meapet_config::{is_env_placeholder, DirectLlmConfig};
-use meapet_direct::{DirectClientConfig, DirectError, DirectProtocol};
+use meapet_direct::{
+    CanonicalChatRequest, ContentPart, DirectClientConfig, DirectError, DirectProtocol,
+    MessageContent,
+};
 use meapet_protocol::{messages::ProviderDraft, ErrorCategory};
 
 pub(super) fn client_config(direct: &DirectLlmConfig) -> Result<DirectClientConfig, DirectError> {
@@ -35,6 +38,67 @@ fn same_provider(saved: &DirectLlmConfig, protocol: &str, base: &str) -> bool {
     matches!((endpoint(base), endpoint(&saved.api_base)), (Some(a), Some(b)) if a == b)
 }
 
+const DEFAULT_CONTEXT: u32 = 1_048_576;
+
+/// Keep the provider's hard ceiling separate from the user's preference. Do
+/// not turn a fallback context size into an output request or KV allocation.
+pub(super) fn apply_model_limits(direct: &DirectLlmConfig, req: &mut CanonicalChatRequest) {
+    let limits = direct
+        .model_limits
+        .iter()
+        .find(|row| row.model == req.model && same_provider(direct, &row.protocol, &row.api_base));
+    let manual = limits.and_then(|row| row.manual_context).filter(|v| *v > 0);
+    let reported = limits
+        .and_then(|row| row.reported_context)
+        .filter(|v| *v > 0);
+    let window = manual
+        .or(reported)
+        .unwrap_or(DEFAULT_CONTEXT)
+        .min(reported.unwrap_or(u32::MAX));
+    let output = limits
+        .and_then(|row| row.max_output_tokens)
+        .filter(|v| *v > 0);
+    req.max_tokens = req.max_tokens.min(output.unwrap_or(u32::MAX)).min(window);
+
+    // No tokenizer is shared across protocols. Reserve UTF-8 bytes for text
+    // when retaining prior turns. Never truncate the system or current input,
+    // or count encoded image bytes as tokens. Only the provider knows exact usage.
+    let text_bytes = |msg: &meapet_direct::CanonicalMessage| match &msg.content {
+        MessageContent::Text(text) => text.len(),
+        MessageContent::Parts(parts) => parts
+            .iter()
+            .map(|part| match part {
+                ContentPart::Text { text } => text.len(),
+                ContentPart::Image { .. } => 0,
+            })
+            .sum(),
+    };
+    let mut bytes = req.messages.iter().map(text_bytes).sum::<usize>();
+    let mut start = 1;
+    while start + 1 < req.messages.len() && bytes > (window - req.max_tokens) as usize {
+        bytes -= text_bytes(&req.messages[start]);
+        start += 1;
+        if start + 1 < req.messages.len() && req.messages[start].role == "assistant" {
+            bytes -= text_bytes(&req.messages[start]);
+            start += 1;
+        }
+    }
+    if start > 1 {
+        req.messages.drain(1..start);
+    }
+    if bytes < window as usize {
+        req.max_tokens = req.max_tokens.min(window - bytes as u32);
+    }
+    if direct.protocol == "ollama_chat" && (manual.is_some() || reported.is_some()) {
+        req.extra.insert(
+            "options".into(),
+            serde_json::json!({
+                "temperature":req.temperature, "num_predict":req.max_tokens, "num_ctx":window
+            }),
+        );
+    }
+}
+
 pub(super) fn detach_old_credentials(next: &mut DirectLlmConfig, saved: &DirectLlmConfig) {
     if !same_provider(saved, &next.protocol, &next.api_base) {
         if next.api_key.trim() == "***"
@@ -51,7 +115,7 @@ pub(super) fn detach_old_credentials(next: &mut DirectLlmConfig, saved: &DirectL
 pub(super) async fn list_models(
     saved: &DirectLlmConfig,
     draft: ProviderDraft,
-) -> Result<Vec<String>, DirectError> {
+) -> Result<meapet_direct::ModelCatalog, DirectError> {
     let same = same_provider(saved, &draft.protocol, &draft.api_base);
     let key = draft.api_key.trim();
     // A draft cannot read arbitrary environment variables or transfer a masked key.
@@ -76,7 +140,7 @@ pub(super) async fn list_models(
         cfg.ca_file = saved.ca_file.clone();
         cfg.extra_headers = saved.extra_headers.clone();
     }
-    cfg.provider_catalog().await
+    cfg.catalog_with_limits().await
 }
 
 #[cfg(test)]
@@ -115,6 +179,53 @@ mod tests {
         }
     }
 
+    #[test]
+    fn preferences_round_trip_and_do_not_override_provider_limits() {
+        let mut direct: DirectLlmConfig = serde_json::from_value(json!({
+            "protocol":"ollama_chat", "api_base":"http://localhost:11434", "model":"a",
+            "model_limits":[
+                {"model":"a", "protocol":"ollama_chat", "api_base":"http://localhost:11435",
+                 "manual_context":100},
+                {"model":"a", "protocol":"ollama_chat", "api_base":"http://localhost:11434",
+                 "manual_context":1_000_000, "reported_context":32768, "max_output_tokens":512},
+                {"model":"b", "protocol":"ollama_chat", "api_base":"http://localhost:11434",
+                 "manual_context":8192}
+            ]
+        }))
+        .unwrap();
+        direct = serde_json::from_str(&serde_json::to_string(&direct).unwrap()).unwrap();
+        let request = |model| {
+            let mut req = CanonicalChatRequest::new(model, vec![]);
+            apply_model_limits(&direct, &mut req);
+            req
+        };
+        assert_eq!(request("a").extra["options"]["num_ctx"], 32768);
+        assert_eq!(request("a").max_tokens, 512);
+        assert_eq!(request("b").extra["options"]["num_ctx"], 8192);
+        assert_eq!(request("b").max_tokens, direct.max_tokens);
+        assert!(!request("unreported").extra.contains_key("options"));
+        assert_eq!(direct.model_limits[1].manual_context, Some(1_000_000));
+
+        use meapet_direct::CanonicalMessage as Message;
+        let mut req = CanonicalChatRequest::new(
+            "b",
+            vec![
+                Message::text("system", "system"),
+                Message::text("user", "x".repeat(8300)),
+                Message::text("assistant", "old"),
+                Message::text("user", "current"),
+            ],
+        );
+        apply_model_limits(&direct, &mut req);
+        assert_eq!(
+            req.messages,
+            vec![
+                Message::text("system", "system"),
+                Message::text("user", "current")
+            ]
+        );
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn panel_discovers_models_without_saving_the_draft_or_exporting_a_key() {
         let app = Router::new().route(
@@ -125,7 +236,7 @@ mod tests {
                     "Bearer draft" => "draft-model",
                     _ => panic!("unexpected credential"),
                 };
-                Json(json!({"data":[{"id":name}]}))
+                Json(json!({"data":[{"id":name,"context_window":32768,"max_output_tokens":768}]}))
             }),
         );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -159,14 +270,18 @@ mod tests {
                 (ok, payload)
             })
         };
-        assert_eq!(
-            fetch(&base, "***"),
-            (true, json!({"models":["saved-model"]}))
-        );
-        assert_eq!(
-            fetch(&base, "\u{feff}Bearer draft\u{200b}"),
-            (true, json!({"models":["draft-model"]}))
-        );
+        for (key, expected) in [
+            ("***", "saved-model"),
+            ("\u{feff}Bearer draft\u{200b}", "draft-model"),
+        ] {
+            let (ok, payload) = fetch(&base, key);
+            assert!(ok);
+            assert_eq!(payload["models"], json!([expected]));
+            assert_eq!(
+                payload["limits"][expected],
+                json!({"context_window":32768,"max_output_tokens":768})
+            );
+        }
         assert!(!fetch(&format!("{base}/other"), "***").0);
         assert!(!fetch(&base, "$UNRELATED_VARIABLE").0);
         assert!(rt.config_snapshot() == original);
