@@ -1,0 +1,64 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Provider picker regression</title>
+<output>Running…</output>
+<script type="module">
+  // Serve apps/meapet-panel on loopback. Use the real fieldset with a stub IPC boundary.
+  import { createProviderPicker } from "../ui/provider-picker.js";
+
+  const output = document.querySelector("output");
+  function check(condition, name) {
+    if (!condition) {
+      output.textContent = "FAIL " + name;
+      throw new Error(name);
+    }
+  }
+
+  const html = await (await fetch("../ui/index.html")).text();
+  const ui = new DOMParser().parseFromString(html, "text/html");
+  document.body.append(ui.querySelector("#cfg-direct-model").closest("fieldset"));
+  const el = (id) => document.getElementById(id);
+  const model = el("cfg-direct-model");
+  const key = el("cfg-direct-key");
+  const preset = el("cfg-provider-preset");
+  const fetchButton = el("fetch-models");
+  const options = el("model-options");
+  const requests = [];
+  const picker = createProviderPicker((cmd, { draft }) => {
+    check(cmd === "list_provider_models", "no implicit save");
+    return new Promise((resolve, reject) => requests.push({ draft, resolve, reject }));
+  });
+  const saved = { protocol: "openai_chat", api_base: "https://a.invalid", api_key: "***" };
+  picker.load(saved);
+  picker.setPresets([
+    { ...saved, id: "a", name: "A", models: ["first", "second"] },
+    { id: "b", name: "B", api_base: "https://b.invalid/v1", protocol: saved.protocol },
+  ]);
+  el("toggle-models").click();
+  check(!requests.length && options.children.length === 2, "offline choices");
+  options.children[1].click();
+  check(picker.read().model === "second", "select model");
+  key.value = "fixture";
+  key.dispatchEvent(new Event("input"));
+  fetchButton.click();
+  check(requests[0].draft.api_key === "fixture", "use draft");
+  requests[0].reject("HTTP 401");
+  await Promise.resolve();
+  check(key.value === "fixture" && model.value === "second" && !fetchButton.disabled, "retain fields");
+  fetchButton.click();
+  model.value = "custom";
+  model.dispatchEvent(new Event("input"));
+  requests[1].resolve({ payload: { models: ["available"] } });
+  await Promise.resolve();
+  check(model.value === "custom", "preserve edits");
+  el("toggle-models").click();
+  check(options.textContent === "available", "replace suggestions");
+  fetchButton.click();
+  preset.value = "b";
+  preset.dispatchEvent(new Event("change"));
+  requests[2].resolve({ payload: { models: ["stale"] } });
+  await Promise.resolve();
+  el("toggle-models").click();
+  check(!key.value && options.hidden, "isolate credentials and late results");
+  output.textContent = "PASS";
+</script>

@@ -9,6 +9,7 @@ pub mod doctor;
 pub mod events;
 pub mod interaction;
 pub mod memory_worker;
+mod provider;
 pub mod updater;
 
 use std::collections::{BTreeMap, VecDeque};
@@ -33,8 +34,8 @@ use meapet_conversation::{
     PresentationInput, TurnPresentation, TurnToken,
 };
 use meapet_direct::{
-    CanonicalChatRequest, CanonicalMessage, ContentPart, DirectClient, DirectClientConfig,
-    DirectProtocol, DirectStreamEvent, MessageContent,
+    CanonicalChatRequest, CanonicalMessage, ContentPart, DirectClient, DirectProtocol,
+    DirectStreamEvent, MessageContent,
 };
 use meapet_mcp::{CompanionMcpServer, McpServerConfig};
 use meapet_memory::{
@@ -1510,63 +1511,14 @@ impl AppRuntime {
     pub async fn test_connectivity(self: &Arc<Self>, target: &str) -> Value {
         let cfg = self.config_snapshot();
         match target.trim().to_ascii_lowercase().as_str() {
-            "direct" => {
-                let proto = match DirectProtocol::parse(&cfg.llm.direct.protocol) {
-                    Ok(p) => p,
-                    Err(e) => {
-                        return json!({"ok": false, "target": "direct", "message": e.safe_message});
-                    }
-                };
-                let client_cfg = match DirectClientConfig::new(
-                    proto,
-                    &cfg.llm.direct.api_base,
-                    cfg.llm.direct.resolved_api_key(),
-                ) {
-                    Ok(c) => c,
-                    Err(e) => {
-                        return json!({"ok": false, "target": "direct", "message": e.safe_message});
-                    }
-                };
-                let probe_url = match proto {
-                    DirectProtocol::OllamaChat => client_cfg.endpoint("/api/tags"),
-                    DirectProtocol::AnthropicMessages => client_cfg.endpoint("/v1/models"),
-                    DirectProtocol::OpenaiChat | DirectProtocol::OpenaiResponses => {
-                        client_cfg.endpoint("/v1/models")
-                    }
-                };
-                let http = reqwest::Client::builder()
-                    .timeout(Duration::from_secs(8))
-                    .build()
-                    .unwrap_or_else(|_| reqwest::Client::new());
-                let mut req = http.get(&probe_url);
-                let key = cfg.llm.direct.resolved_api_key();
-                if !key.is_empty() {
-                    if proto == DirectProtocol::AnthropicMessages {
-                        req = req
-                            .header("x-api-key", key)
-                            .header("anthropic-version", "2023-06-01");
-                    } else {
-                        req = req.bearer_auth(key);
-                    }
-                }
-                match req.send().await {
-                    Ok(r) if r.status().is_success() => json!({
-                        "ok": true,
-                        "target": "direct",
-                        "message": format!("直连服务响应正常 (HTTP {} · {})", r.status().as_u16(), proto.as_str())
-                    }),
-                    Ok(r) => json!({
-                        "ok": false,
-                        "target": "direct",
-                        "message": format!("直连服务返回 HTTP {}（请检查 API Key 或地址）", r.status().as_u16())
-                    }),
-                    Err(_) => json!({
-                        "ok": false,
-                        "target": "direct",
-                        "message": "无法连接到直连模型服务，请检查网络与 API Base URL。"
-                    }),
-                }
-            }
+            "direct" => match provider::client_config(&cfg.llm.direct) {
+                Ok(client) => match client.provider_catalog().await {
+                    Ok(models) => json!({"ok": true, "target": "direct",
+                        "message": format!("直连服务返回了 {} 个模型。", models.len())}),
+                    Err(e) => json!({"ok": false, "target": "direct", "message": e.safe_message}),
+                },
+                Err(e) => json!({"ok": false, "target": "direct", "message": e.safe_message}),
+            },
             "agent" => {
                 let state = self
                     .agent_backend
@@ -2213,20 +2165,9 @@ impl AppRuntime {
         presentation: &mut TurnPresentation,
         tts_router: &Arc<TtsRouter>,
     ) -> Result<(), (ErrorCategory, String)> {
-        let protocol = DirectProtocol::parse(&cfg.llm.direct.protocol)
+        let client = provider::client_config(&cfg.llm.direct)
+            .and_then(DirectClient::new)
             .map_err(|e| (e.category, e.safe_message))?;
-        let mut client_cfg = DirectClientConfig::new(
-            protocol,
-            &cfg.llm.direct.api_base,
-            cfg.llm.direct.resolved_api_key(),
-        )
-        .map_err(|e| (e.category, e.safe_message))?;
-        client_cfg.timeout_seconds = cfg.llm.direct.timeout_seconds;
-        client_cfg.verify_tls = cfg.llm.direct.verify_tls;
-        client_cfg.ca_file = cfg.llm.direct.ca_file.clone();
-        client_cfg.extra_headers = cfg.llm.direct.extra_headers.clone();
-
-        let client = DirectClient::new(client_cfg).map_err(|e| (e.category, e.safe_message))?;
 
         let format_prompt = build_output_protocol_prompt(caps, &cfg.character.name);
         let cancel_for_embed = token.cancellation_token();
@@ -3027,6 +2968,23 @@ impl AppRuntime {
                     payload: serde_json::to_value(res).unwrap_or_else(|_| json!({})),
                 }
             }
+            PanelCommand::ListProviderModels { draft } => {
+                let saved = self.config_snapshot();
+                match rt_handle.block_on(provider::list_models(&saved.llm.direct, draft)) {
+                    Ok(models) => PetToPanel::JsonResponse {
+                        id,
+                        ok: true,
+                        detail: "ok".to_string(),
+                        payload: json!({ "models": models }),
+                    },
+                    Err(error) => PetToPanel::JsonResponse {
+                        id,
+                        ok: false,
+                        detail: error.safe_message,
+                        payload: json!({}),
+                    },
+                }
+            }
             PanelCommand::ListProviderPresets => {
                 let presets = builtin_provider_presets();
                 let channels: Vec<Value> = ACQUISITION_CHANNELS
@@ -3096,6 +3054,10 @@ impl AppRuntime {
                         // Restore every redacted ("***") secret field—including Memory v2 keys—
                         // using ConfigV2's single-source-of-truth restoration helper.
                         let existing = self.config_snapshot();
+                        provider::detach_old_credentials(
+                            &mut incoming.llm.direct,
+                            &existing.llm.direct,
+                        );
                         incoming.restore_redacted_secrets(&existing);
                         let rt = Arc::clone(self);
                         match rt_handle.block_on(async move { rt.reload_config(incoming).await }) {
